@@ -1,0 +1,13 @@
+{
+  "name": "bluff-harbour-ipa-ci",
+  "private": true,
+  "description": "Browser side of the iOS app's lobby interop test (ci/web-peer.mjs).",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "web-peer": "node web-peer.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}

@@ -1,0 +1,94 @@
+/* Bluff Harbour OST player (src/music.js). Stage pixels; the #stage is scaled by a CSS transform.
+   Dock: directly left of #mute (right edge x = 904, top 8, height 34; on touch screens x = 896 and 310 wide). Panel drops down from it. */
+#music { position: absolute; right: 56px; top: 8px; width: 270px; height: 34px; z-index: 6; pointer-events: none;
+  font: 12px/1.25 var(--body, 'Harbour Mono', ui-monospace, monospace); color: #f1e3c4; }
+#music > * { pointer-events: auto; }
+
+.mp-dock { display: flex; align-items: center; gap: 4px; height: 34px; }
+.mp-btn { flex: none; width: 34px; height: 34px; padding: 0; display: grid; place-items: center; font-size: 12px; }
+.mp-btn svg { width: 14px; height: 14px; fill: currentColor; pointer-events: none; }
+.mp-open svg { transition: transform .15s; }
+#music.mp-open .mp-open svg { transform: rotate(180deg); }
+#music.mp-playing .mp-dock .mp-play { color: #ffcf5a; }
+#music.mp-muted .mp-title-text { opacity: .55; text-decoration: line-through; text-decoration-color: rgba(241,227,196,.5); }
+
+.mp-title { position: relative; flex: 1; min-width: 0; height: 34px; padding: 0 9px; overflow: hidden; white-space: nowrap; cursor: pointer;
+  border: 3px solid #1a1210; border-radius: 7px; background: rgba(42,26,18,.92); box-shadow: inset 0 0 0 2px #c79a4a;
+  font: bold 12px/28px var(--body, 'Harbour Mono', ui-monospace, monospace); text-overflow: ellipsis; }
+.mp-title-text { display: inline-block; }
+.mp-title.mp-marquee { text-overflow: clip; }
+.mp-title.mp-marquee .mp-title-text { animation: mp-marquee 9s ease-in-out infinite; }
+@keyframes mp-marquee { 0%, 18% { transform: translateX(0); } 50%, 68% { transform: translateX(var(--mp-shift, 0)); } 100% { transform: translateX(0); } }
+#music.mp-off .mp-title { color: #b49c78; }
+
+.mp-panel { position: absolute; right: 0; top: 42px; width: 300px; padding: 9px 10px 10px; border: 3px solid #1a1210; border-radius: 10px;
+  background: rgba(42,26,18,.97); box-shadow: inset 0 0 0 2px #c79a4a, 0 4px 0 rgba(0,0,0,.5); animation: mp-drop .16s ease-out; }
+@keyframes mp-drop { from { opacity: 0; transform: translateY(-6px); } }
+.mp-row { display: flex; align-items: center; gap: 6px; }
+.mp-row + .mp-row { margin-top: 8px; }
+.mp-time { flex: none; width: 32px; font-size: 11px; color: #b49c78; font-variant-numeric: tabular-nums; }
+.mp-total { text-align: right; }
+.mp-transport { justify-content: center; }
+.mp-big { width: 44px; }
+.mp-mode { width: auto; min-width: 92px; padding: 0 8px; margin-left: 6px; font-size: 11px; }
+.mp-volume { font-size: 10px; color: #b49c78; text-transform: uppercase; letter-spacing: 1px; }
+.mp-volume input { flex: 1; }
+
+/* Range inputs: brass track on ink, chunky thumb. */
+#music input[type=range] { -webkit-appearance: none; appearance: none; flex: 1; min-width: 0; height: 12px; margin: 0; padding: 0; cursor: pointer;
+  border: 2px solid #1a1210; border-radius: 6px; background: #120b07; }
+#music .mp-seek { background: linear-gradient(90deg, #c79a4a var(--mp-fill, 0%), #120b07 var(--mp-fill, 0%)); }
+#music input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 18px; border: 2px solid #1a1210; border-radius: 4px; background: #e2b864; }
+#music input[type=range]::-moz-range-thumb { width: 10px; height: 14px; border: 2px solid #1a1210; border-radius: 4px; background: #e2b864; }
+#music input[type=range]:focus-visible { outline: 3px solid #ffcf5a; outline-offset: 2px; }
+
+/* Title theme row above the five table tracks; the whole panel ends above the bid picker. */
+.mp-lists { margin: 9px 0 0; padding: 3px 3px 4px; border: 2px solid #1a1210; border-radius: 6px; background: rgba(18,11,7,.75); }
+.mp-group { margin: 3px 7px 1px; font-size: 10px; letter-spacing: 1px; text-transform: uppercase; color: #b49c78; }
+.mp-group + .mp-list { margin-bottom: 4px; }
+.mp-list { list-style: none; margin: 0; padding: 0; }
+.mp-item { display: flex; width: 100%; align-items: baseline; gap: 8px; padding: 3px 7px; text-align: left; border: 0; border-radius: 4px;
+  background: transparent; box-shadow: none; font: 12px var(--body, 'Harbour Mono', ui-monospace, monospace); color: #f1e3c4; }
+.mp-item:active:not(:disabled) { transform: none; box-shadow: none; }
+@media (hover: hover) { .mp-item:hover:not(:disabled) { background: rgba(199,154,74,.18); filter: none; } }
+.mp-item:active:not(:disabled) { background: rgba(199,154,74,.18); }
+.mp-item:focus-visible { outline: 2px solid #ffcf5a; outline-offset: -2px; }
+.mp-item-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-item-len { flex: none; font-size: 11px; color: #b49c78; font-variant-numeric: tabular-nums; }
+.mp-item.mp-current { background: #c79a4a; color: #1a1210; font-weight: bold; }
+.mp-item.mp-current .mp-item-len { color: #1a1210; }
+.mp-item.mp-current .mp-item-title::before { content: '\266A\00a0'; }
+.mp-item.mp-failed { opacity: 1; filter: none; color: #e0503a; text-decoration: line-through; }
+.mp-item.mp-failed .mp-item-len::after { content: ' \2715'; }
+.mp-unavailable { margin: 8px 0 0; font-size: 12px; color: #e0503a; }
+
+/* Touch screens (see style.css): dock buttons and the title get 56 stage px hit areas; the title keeps its drawn
+   34 px box as a ::before inside a taller transparent box, because it clips its own overflow for the marquee. */
+@media (pointer: coarse) {
+  #music { right: 64px; width: 310px; }
+  .mp-dock { gap: 12px; }
+  .mp-dock .mp-btn { width: 44px; }
+  .mp-dock .mp-btn::after { inset: -11px -9px -17px; }
+  .mp-title { z-index: 0; height: 56px; margin: -8px 0 -14px; padding: 11px 9px 17px; border: solid transparent; border-width: 0 3px;
+    background: none; box-shadow: none; }
+  .mp-title::before { content: ''; position: absolute; z-index: -1; left: -3px; right: -3px; top: 8px; height: 34px;
+    border: 3px solid #1a1210; border-radius: 7px; background: rgba(42,26,18,.92); box-shadow: inset 0 0 0 2px #c79a4a; }
+  .mp-panel { top: 48px; width: 320px; }
+  .mp-row + .mp-row { margin-top: 12px; }
+  .mp-transport { gap: 6px; }
+  .mp-transport .mp-btn { width: 50px; height: 44px; }
+  .mp-transport .mp-btn::after { inset: -9px -6px; }
+  .mp-transport .mp-mode { width: auto; min-width: 100px; }
+  #music input[type=range] { height: 56px; border: 0; background: transparent; }
+  #music input[type=range]::-webkit-slider-runnable-track { height: 12px; border: 2px solid #1a1210; border-radius: 6px; background: #120b07; }
+  #music .mp-seek::-webkit-slider-runnable-track { background: linear-gradient(90deg, #c79a4a var(--mp-fill, 0%), #120b07 var(--mp-fill, 0%)); }
+  #music input[type=range]::-webkit-slider-thumb { width: 22px; height: 28px; margin-top: -10px; }
+  .mp-item { min-height: 36px; align-items: center; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-title.mp-marquee { text-overflow: ellipsis; }
+  .mp-title.mp-marquee .mp-title-text { display: inline; animation: none; }
+  .mp-panel { animation: none; }
+  .mp-open svg { transition: none; }
+}

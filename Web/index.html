@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Bluff Harbour</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='1' width='14' height='14' rx='3' fill='%23f4ecd8' stroke='%231a1210'/%3E%3Ccircle cx='5' cy='5' r='1.5' fill='%231a1210'/%3E%3Ccircle cx='8' cy='8' r='1.5' fill='%231a1210'/%3E%3Ccircle cx='11' cy='11' r='1.5' fill='%231a1210'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./music.css"></head>
+<body>
+<div id="frame">
+<canvas id="game" width="960" height="540" aria-label="Tavern table"></canvas>
+<div id="stage" data-screen="title">
+
+  <div id="hud" aria-live="polite">
+    <div id="hud-round"></div>
+    <div id="hud-rules"></div>
+  </div>
+  <div id="seats"></div>
+  <div id="callout" hidden></div>
+
+  <div id="picker" hidden>
+    <div class="pk-row pk-qty">
+      <button class="pk-step" id="qty-down" aria-label="Fewer dice">&minus;</button>
+      <div id="qty-val" aria-live="polite">1</div>
+      <button class="pk-step" id="qty-up" aria-label="More dice">+</button>
+      <span class="pk-times">&times;</span>
+    </div>
+    <div class="pk-row pk-faces" id="faces"></div>
+    <div class="pk-row pk-hint" id="pk-hint"></div>
+    <div class="pk-row pk-acts">
+      <button id="btn-bid" class="brass">Bid</button>
+      <button id="btn-call" class="red">Liar!</button>
+      <button id="btn-exact" class="teal">Spot on</button>
+    </div>
+    <div class="pk-row pk-foot">
+      <button id="btn-advice" class="ghost">Ask the Old Salt</button>
+      <div id="clock"><div id="clock-fill"></div></div>
+    </div>
+  </div>
+
+  <button id="btn-continue" class="brass" hidden>Next round &rsaquo;</button>
+  <button id="mute" aria-label="Sound on" title="Sound (M)">&#9835;</button>
+  <div id="music"></div>
+
+  <section id="title" class="screen">
+    <h1><span>Bluff</span> Harbour</h1>
+    <p class="tag">Liar's dice at the dockside table</p>
+    <div class="menu">
+      <button id="start" class="brass big">Play</button>
+      <div class="menu-pair" id="lobby-pair" hidden>
+        <button id="btn-lobby" class="ghost">Create lobby</button>
+        <button id="btn-join" class="ghost">Join lobby</button>
+      </div>
+      <div class="menu-pair">
+        <button id="btn-setup" class="ghost">Table setup</button>
+        <button id="btn-how" class="ghost">How to Play</button>
+      </div>
+    </div>
+    <p id="title-record" class="record"></p>
+    <div id="preload"><div id="preload-fill"></div></div>
+    <a id="app-link" class="app-link" href="app/" hidden>Android app</a>
+  </section>
+
+  <section id="setup" class="screen" hidden>
+    <h2>Pull up a chair</h2>
+    <p class="sub">Choose who sits at your table.</p>
+    <div id="setup-bots"></div>
+    <div class="toggles">
+      <label class="toggle"><input type="checkbox" id="opt-wild"><span>Ones are wild</span><small>Ones count toward every face, and you can bid ones at half the count.</small></label>
+      <label class="toggle"><input type="checkbox" id="opt-exact"><span>Exact call</span><small>Say "Spot on": if the bid is exactly right, everyone else loses a die.</small></label>
+    </div>
+    <div class="menu row">
+      <button id="setup-go" class="brass big">Sit down</button>
+      <button id="setup-back" class="ghost">Back</button>
+    </div>
+  </section>
+
+  <section id="howto" class="screen" hidden>
+    <h2>How to Play</h2>
+    <ol>
+      <li>Everyone shakes five dice under a cup. You see only your own.</li>
+      <li>On your turn, raise the bid: claim there are <b>at least</b> so many of one face on the <b>whole table</b>. A raise is more dice, or the same number of a higher face.</li>
+      <li><b>Ones are wild:</b> they count toward every other face. "Six fours" counts every four <b>and</b> every one.</li>
+      <li>You can bid ones too; they count only as ones. Ones need half the count, rounded up: after <b>5 fours</b>, <b>3 ones</b> is a raise. Leaving ones takes double plus one: after <b>3 ones</b>, bid <b>7</b> of any face.</li>
+      <li>Think the last bid is a lie? Shout <b>Liar!</b> Every cup lifts and the dice are counted. If the bid holds, the caller loses a die. If it was a bluff, the bidder loses one.</li>
+      <li>Lose all your dice and you're out. The last player holding dice wins the table.</li>
+    </ol>
+    <p class="sub">Table setup: turn <b>Ones wild</b> off for plain counting, where ones are simply the lowest face. <b>Exact call</b> &mdash; say "Spot on" when the bid is exactly right: everyone else loses a die; miss and you lose one.</p>
+    <p class="keys">Keys: &uarr;&darr; quantity &middot; &larr;&rarr; or 1&ndash;6 face &middot; Enter bid &middot; L liar &middot; S spot on &middot; A advice &middot; Space next round &middot; M sound &middot; P music on/off &middot; N next track</p>
+    <div class="menu"><button id="how-back" class="brass">Got it</button></div>
+  </section>
+
+  <section id="lobby" class="screen" hidden aria-labelledby="lobby-title">
+    <h2 id="lobby-title">Your lobby</h2>
+    <p id="lobby-status" class="sub" role="status" aria-live="polite"></p>
+    <div class="lobby-grid">
+      <div class="lb-panel">
+        <div class="lb-head lb-room">Room code <b id="lobby-code" class="lb-code"></b></div>
+        <div class="lb-invite"><input id="invite-link" type="text" readonly aria-label="Invite link" spellcheck="false"><button id="invite-copy" class="brass">Copy</button><button id="invite-share" class="brass" hidden>Share</button></div>
+        <label class="lb-head" for="lobby-name">Your name</label>
+        <input id="lobby-name" type="text" maxlength="16" autocomplete="nickname" spellcheck="false" placeholder="Your name">
+        <div id="lobby-settings">
+          <div class="lb-head">Table <span id="lobby-seats" class="lb-dim"></span></div>
+          <div class="lb-bots"><button id="bots-down" class="pk-step" aria-label="Fewer computer players">&minus;</button><span id="bots-val" aria-live="polite"></span><button id="bots-up" class="pk-step" aria-label="More computer players">+</button></div>
+          <label class="lb-check"><input type="checkbox" id="lb-wild"><span>Ones are wild</span></label>
+          <label class="lb-check"><input type="checkbox" id="lb-exact"><span>Exact call</span></label>
+        </div>
+      </div>
+      <div class="lb-panel">
+        <div class="lb-head">At the table <span id="lobby-count" class="lb-dim"></span></div>
+        <ul id="lobby-players"></ul>
+        <p class="lb-note">The host's browser runs the table: if the host closes the page, the table ends. Players connect directly, and some networks block that.</p>
+      </div>
+    </div>
+    <div class="menu row">
+      <button id="lobby-start" class="brass big">Start table</button>
+      <button id="lobby-leave" class="ghost">Leave</button>
+    </div>
+  </section>
+
+  <section id="join" class="screen" hidden aria-labelledby="join-title">
+    <h2 id="join-title">Join the table</h2>
+    <p id="join-invited" class="sub">You are invited to a game of Bluff Harbour, room <b id="join-code"></b>.</p>
+    <a id="join-app" class="app-link" href="app/" hidden>Open in the Android app &rsaquo;</a>
+    <p id="join-ask" class="sub" hidden>Type the room code the host reads out, or paste their whole invite link.</p>
+    <div class="lb-panel lb-join">
+      <div id="join-code-field" hidden>
+        <label class="lb-head" for="join-input">Room code or invite link</label>
+        <input id="join-input" type="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="next" placeholder="e.g. K7MP2Q" aria-describedby="join-status">
+      </div>
+      <label class="lb-head" for="join-name">Your name at the table</label>
+      <input id="join-name" type="text" maxlength="16" autocomplete="nickname" spellcheck="false" enterkeyhint="go" placeholder="Your name">
+    </div>
+    <p id="join-status" class="sub" role="status" aria-live="polite"></p>
+    <div class="menu row">
+      <button id="join-go" class="brass big">Join</button>
+      <button id="join-back" class="ghost">Play solo instead</button>
+    </div>
+  </section>
+
+  <section id="notice" class="screen" hidden aria-labelledby="notice-title">
+    <h2 id="notice-title"></h2>
+    <p id="notice-text" class="sub" role="alert"></p>
+    <div class="menu row">
+      <button id="notice-retry" class="brass" hidden>Try again</button>
+      <button id="notice-ok" class="ghost">Back to title</button>
+    </div>
+  </section>
+
+  <section id="result" class="screen" hidden>
+    <div id="medal"></div>
+    <h2 id="res-title"></h2>
+    <p id="res-rank" class="rank"></p>
+    <p id="res-detail" class="sub"></p>
+    <p id="res-record" class="record"></p>
+    <div class="menu row">
+      <button id="again" class="brass big">Deal again</button>
+      <button id="res-setup" class="ghost">Change table</button>
+      <button id="res-lobby" class="ghost" hidden>Back to lobby</button>
+      <p id="res-wait" class="sub" hidden>Waiting for the host to deal again&hellip;</p>
+      <button id="res-title-btn" class="ghost">Title</button>
+    </div>
+  </section>
+</div>
+</div>
+<script type="module" src="./client.js"></script>
+</body></html>

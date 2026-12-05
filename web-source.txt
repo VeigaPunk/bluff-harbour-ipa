@@ -1,0 +1,38 @@
+# Written by tools/sync-web.sh. Web/ and upstream-checks/ are untouched copies from this commit.
+repository: VeigaPunk/bluff-harbour
+commit: 1b901d015bb1d1a98a38867411c0e164414fa8e3
+subject: Tell a guest who went offline so, and keep their seat; release notes name the in-browser app link
+date: 2026-12-03T13:18:35-03:00
+
+[Web]
+d6da05f9b8e524a49a99b72785e0bc9c74b187be assets-src/audio/lift.mp3
+5caec2af7b6b402bec2b66101e4a6067a5a2f25e assets-src/audio/rattle.mp3
+b1446c4591db1529b64ac8aae97c70487fd3fa6e assets-src/audio/shanty-loop.mp3
+51f708210e5692a83ece6ebed7391ea17669ad32 assets-src/audio/splash.mp3
+8bee4148c1d54dbf5dae6d6c117fc80414266abb assets-src/fonts/OFL.txt
+f68cc228dddbd75973d138def09c0d49c9933a64 assets-src/fonts/jetbrains-mono-nl-bold.woff2
+234c164e3754b622e6a22278926135622fa405a4 assets-src/fonts/jetbrains-mono-nl-italic.woff2
+8b7e05fffdb05351013f383350c4cef1b74ee2cf assets-src/fonts/jetbrains-mono-nl-regular.woff2
+6bebad88a335efa8174cacb6f2a1e85028222dd1 assets-src/music/chill-ol-fan.ogg
+2c430f40c3584c2d1dae6a8718f636b97f9fac4b assets-src/music/stare-away-to-heaven.ogg
+2dfb2ade3d312225b80fa87851189f5f62333fdb client.js
+ad23a5ce647735d83e750bdff244d1d20491f65a index.html
+06c9bc655a26c420b0e8c41158a46beb3c8edb46 logic.js
+7dfb8dd9dbd0f800abdb22f2f7456f160bd9a086 music.css
+7a0bd68686284e875498d0fd51bc5995e7551204 src/audio.js
+104c4e07d89dd2fab5d0ecc8233677baa869d187 src/layout.js
+b5439151477faf0501ac2b002c04ac584eb7558d src/music.js
+6cb28d69b7f859b5e3b32bef1d2b223f75a6d018 src/net.js
+432227dea7c6c315f05e1aafbe85827c6e65dd06 src/render.js
+1f3e9e96aa8bd74b1f9e43d129732c51392cb36c src/room.js
+cb2f446c8f10bf09237810d1e4718a79e2d30ace src/tracks.js
+6d7990023ced712471719c8d09362f90324b010e src/ui.js
+592875c324eaf2faeba4cd297ae5dd14abb8e431 style.css
+fca73bd7f86080f48d3f98e8899484923eea8839 vendor/peerjs/LICENSE
+77d84ffc5c5d66a5329c57e0feafe03518e9929b vendor/peerjs/peerjs.min.js
+748f59feaf920e2fb98668bef3542ae7640748e4 vendor/peerjs/peerjs.min.js.map
+
+[upstream-checks]
+6c922085a7c8cdd8f25c2ad856ad47065fd4cb1a app/links.js
+ffe6ed96be2830001960d5634f8a24aa36033bbf design/tests/harness.mjs
+32c6fc8dd32c4ab873b9c3590d204d99a0858616 design/tests/room.mjs

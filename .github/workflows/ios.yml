@@ -1,0 +1,314 @@
+# Builds the sideloadable Bluff Harbour .ipa and proves it: the web copy matches its source commit, the IPA passes
+# tools/check-ipa.py, and the app runs in an iOS simulator (UI tests with screenshots, the in-page diagnostics probe,
+# and lobby interop with a headless Chromium player on the public web build).
+name: ios
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PUBLIC_SITE: https://veigapunk.github.io/bluff-harbour-online/
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  web:
+    name: Web copy and checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Web/ and upstream-checks/ match web-source.txt
+        timeout-minutes: 2
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+          expected, section = {}, None
+          for line in open("web-source.txt", encoding="utf-8"):
+              line = line.strip()
+              m = re.fullmatch(r"\[(.+)\]", line)
+              if m:
+                  section = m.group(1)
+                  continue
+              m = re.fullmatch(r"([0-9a-f]{40}) (.+)", line)
+              if m and section in ("Web", "upstream-checks"):
+                  expected[f"{section}/{m.group(2)}"] = m.group(1)
+          tracked = set(subprocess.run(["git", "ls-files", "-z", "--", "Web", "upstream-checks"], check=True,
+                                       capture_output=True).stdout.decode().split("\0")) - {""}
+          paths = sorted(set(expected) & tracked)
+          actual = dict(zip(paths, subprocess.run(["git", "hash-object", "--stdin-paths"], input="\n".join(paths) + "\n",
+                                                  check=True, capture_output=True, text=True).stdout.split()))
+          bad = [f"missing: {p}" for p in sorted(set(expected) - tracked)]
+          bad += [f"not in web-source.txt: {p}" for p in sorted(tracked - set(expected))]
+          bad += [f"changed: {p}" for p in paths if actual.get(p) != expected[p]]
+          for b in bad:
+              print(f"::error::{b}")
+          print(f"{len(expected)} files listed, {len(tracked)} tracked, {len(bad)} problems")
+          sys.exit(1 if bad or not expected else 0)
+          PY
+
+      - name: Source checks against Web/ (tools/check-web.sh)
+        timeout-minutes: 5
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: bash tools/check-web.sh
+
+      - name: check-ipa.py self-test
+        timeout-minutes: 2
+        run: python3 tools/check-ipa.py --self-test
+
+  ios:
+    name: IPA, simulator UI tests and lobby interop
+    needs: web
+    # macos-26 (arm64): Xcode 26.6 is the image default, with the iOS 26.5 SDK and iOS 26.x simulator runtimes.
+    # Xcode 26 still builds for a deployment target of iOS 16.0.
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      APP_ID: io.github.veigapunk.bluffharbour
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Xcode and paths
+        timeout-minutes: 2
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            echo "::error::$DEVELOPER_DIR is not on this image; installed: $(printf '%s ' /Applications/Xcode*.app)"
+            exit 1
+          fi
+          xcodebuild -version
+          echo "iphoneos SDK $(xcrun --sdk iphoneos --show-sdk-version), simulator SDK $(xcrun --sdk iphonesimulator --show-sdk-version)"
+          out="$RUNNER_TEMP/bh"
+          mkdir -p "$out/shots" "$out/e2e"
+          { echo "BH_OUT=$out"; echo "BH_SHOTS=$out/shots"; echo "BH_E2E=$out/e2e"; } >> "$GITHUB_ENV"
+
+      - name: Pick and boot an iPhone simulator
+        id: sim
+        timeout-minutes: 5
+        run: |
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          xcrun simctl list devices available -j > "$BH_OUT/simulators.json"
+          python3 - "$sdk" "$BH_OUT/simulators.json" <<'PY'
+          import json, os, re, sys
+          sdk = tuple(int(x) for x in sys.argv[1].split(".")[:2])
+          best = None
+          for runtime, devices in json.load(open(sys.argv[2]))["devices"].items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              version = (int(m.group(1)), int(m.group(2)))
+              phones = [d for d in devices if d.get("isAvailable", True) and d["name"].startswith("iPhone")]
+              if not phones or version > sdk:
+                  continue
+              plain = [d for d in phones if re.fullmatch(r"iPhone \d+", d["name"])]
+              if best is None or version > best[0]:
+                  best = (version, (plain or phones)[0])
+          if best is None:
+              sys.exit("::error::no available iPhone simulator for the iOS %d.%d SDK" % sdk)
+          (major, minor), device = best
+          print(f"simulator: {device['name']} iOS {major}.{minor} {device['udid']}")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"SIM_UDID={device['udid']}\nSIM_NAME={device['name']}\nSIM_OS={major}.{minor}\n")
+          PY
+          # The software keyboard, as on a phone (XCUITest types through it).
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+          udid=$(grep '^SIM_UDID=' "$GITHUB_ENV" | tail -1 | cut -d= -f2)
+          xcrun simctl boot "$udid"
+
+      - name: XcodeGen
+        timeout-minutes: 5
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
+          xcodegen generate
+
+      - name: Build for device (unsigned, Release, arm64)
+        timeout-minutes: 20
+        run: |
+          xcodebuild build -project BluffHarbour.xcodeproj -scheme BluffHarbour -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" -quiet
+
+      - name: Package the IPA (ad-hoc signed, no entitlements)
+        timeout-minutes: 3
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: bash tools/package-ipa.sh build/dd/Build/Products/Release-iphoneos/BluffHarbour.app build/bluff-harbour.ipa
+
+      - name: Check the IPA
+        timeout-minutes: 2
+        run: python3 tools/check-ipa.py --web-source web-source.txt build/bluff-harbour.ipa
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ci/package-lock.json
+
+      - name: npm ci (Playwright for the browser player)
+        timeout-minutes: 3
+        working-directory: ci
+        run: npm ci --no-audit --no-fund
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/package-lock.json') }}
+
+      - name: Install Chromium (headless shell)
+        timeout-minutes: 5
+        working-directory: ci
+        run: npx playwright install --only-shell chromium
+
+      - name: Start the browser player (background)
+        id: peer
+        timeout-minutes: 1
+        run: |
+          # Exit status goes to a file: a later step waits for it.
+          ( node ci/web-peer.mjs --dir "$BH_E2E" --site "$PUBLIC_SITE" --timeout 35; echo $? > "$BH_OUT/web-peer.exit" ) \
+            > "$BH_OUT/web-peer.log" 2>&1 &
+          sleep 2
+          cat "$BH_OUT/web-peer.log"
+
+      - name: UI tests on the simulator
+        timeout-minutes: 35
+        env:
+          TEST_RUNNER_BH_SHOTS_DIR: ${{ runner.temp }}/bh/shots
+          TEST_RUNNER_BH_E2E_DIR: ${{ runner.temp }}/bh/e2e
+        run: |
+          echo "simulator: $SIM_NAME iOS $SIM_OS ($SIM_UDID)"
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          set +e
+          xcodebuild test -project BluffHarbour.xcodeproj -scheme BluffHarbour \
+            -destination "id=$SIM_UDID" -derivedDataPath build/dd \
+            -resultBundlePath "$BH_OUT/BluffHarbour.xcresult" -parallel-testing-enabled NO 2>&1 \
+            | tee "$BH_OUT/xcodebuild-test.log" \
+            | grep -E --line-buffered 'Test (Case|Suite)|error:|failed|Skipped|skipped|\*\* TEST|Executed|wrote |note: |app room|browser room|bad invite'
+          status=${PIPESTATUS[0]}
+          set -e
+          ls -l "$BH_SHOTS"
+          exit "$status"
+
+      - name: In-app diagnostics (bh-diagnostics.json)
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          container=$(xcrun simctl get_app_container "$SIM_UDID" "$APP_ID" data 2>/dev/null || true)
+          src=""
+          if [ -n "$container" ] && [ -f "$container/Documents/bh-diagnostics.json" ]; then
+            src="$container/Documents/bh-diagnostics.json"
+          elif [ -f "$BH_SHOTS/bh-diagnostics.json" ]; then
+            src="$BH_SHOTS/bh-diagnostics.json"
+          fi
+          if [ -z "$src" ]; then
+            echo "::error::no bh-diagnostics.json in the app container ($container) or $BH_SHOTS"
+            exit 1
+          fi
+          cp "$src" "$BH_OUT/bh-diagnostics.json"
+          python3 - "$BH_OUT/bh-diagnostics.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          print(json.dumps(d, indent=2))
+          checks = [(k, d.get(k) is True, d.get(k)) for k in ("moduleLoaded", "isSecureContext", "lobbyEntryVisible")]
+          checks += [("rtcPeerConnection", d.get("rtcPeerConnection") == "function", d.get("rtcPeerConnection")),
+                     ("rtcOffer", d.get("rtcOffer") == "ok", d.get("rtcOffer"))]
+          tests = d.get("selfTests")
+          if isinstance(tests, dict) and tests:
+              checks += [(f"selfTests.{k}", isinstance(v, dict) and v.get("pass") is True, (v or {}).get("detail") if isinstance(v, dict) else v)
+                         for k, v in tests.items()]
+          else:
+              checks.append(("selfTests", False, tests))
+          bad = 0
+          for name, ok, value in checks:
+              print(f"{'PASS' if ok else 'FAIL'}  {name}: {value}")
+              if not ok:
+                  bad += 1
+                  print(f"::error::diagnostics {name} = {value!r}")
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: Browser player result
+        if: ${{ !cancelled() && steps.peer.outcome == 'success' }}
+        timeout-minutes: 6
+        run: |
+          # The UI tests are over: the player stops waiting for app files and reports.
+          touch "$BH_E2E/stop"
+          for _ in $(seq 1 300); do [ -f "$BH_OUT/web-peer.exit" ] && break; sleep 1; done
+          cat "$BH_OUT/web-peer.log"
+          if [ ! -f "$BH_OUT/web-peer.exit" ]; then
+            echo "::error::ci/web-peer.mjs did not finish"
+            exit 1
+          fi
+          code=$(cat "$BH_OUT/web-peer.exit")
+          if [ "$code" != 0 ]; then
+            echo "::error::ci/web-peer.mjs failed (exit $code)"
+            exit 1
+          fi
+
+      - name: Pack the result bundle
+        if: always()
+        timeout-minutes: 3
+        run: |
+          if [ -d "${BH_OUT:-}/BluffHarbour.xcresult" ]; then
+            ditto -c -k --norsrc --keepParent "$BH_OUT/BluffHarbour.xcresult" "$BH_OUT/BluffHarbour.xcresult.zip"
+            ls -l "$BH_OUT/BluffHarbour.xcresult.zip"
+          fi
+
+      - name: Upload the IPA
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bluff-harbour-ipa
+          path: build/bluff-harbour.ipa
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots
+          path: |
+            ${{ runner.temp }}/bh/shots
+            ${{ runner.temp }}/bh/e2e/shots
+          if-no-files-found: warn
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostics
+          path: |
+            ${{ runner.temp }}/bh/bh-diagnostics.json
+            ${{ runner.temp }}/bh/web-peer.log
+            ${{ runner.temp }}/bh/e2e/web-console.log
+            ${{ runner.temp }}/bh/xcodebuild-test.log
+            ${{ runner.temp }}/bh/simulators.json
+            ${{ runner.temp }}/bh/BluffHarbour.xcresult.zip
+          if-no-files-found: warn
+          retention-days: 14

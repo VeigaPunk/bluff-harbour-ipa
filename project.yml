@@ -1,0 +1,87 @@
+# XcodeGen spec: `xcodegen generate` writes BluffHarbour.xcodeproj (gitignored; CI generates it).
+name: BluffHarbour
+options:
+  bundleIdPrefix: io.github.veigapunk
+  deploymentTarget:
+    iOS: "16.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+    MARKETING_VERSION: "1.0.0"
+    # Mirrors the Android versionCode.
+    CURRENT_PROJECT_VERSION: "2"
+    # Unsigned device builds (CI passes CODE_SIGNING_ALLOWED=NO, then ad-hoc signs the .app; sideloading tools
+    # re-sign with the player's Apple ID). Simulator builds sign to run locally, no team needed.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: ""
+    "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  BluffHarbour:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: App/Sources
+      - path: App/Resources
+      # A folder reference: the game lands at BluffHarbour.app/Web/ with its tree intact (LocalServer serves it).
+      - path: Web
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: BluffHarbour
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.veigapunk.bluffharbour
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # XcodeGen's application preset sets "iPhone Developer" at target level; restate the project's choice here.
+        CODE_SIGN_IDENTITY: ""
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+
+  BluffHarbourUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: BluffHarbour
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.veigapunk.bluffharbour.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: BluffHarbour
+
+schemes:
+  BluffHarbour:
+    build:
+      targets:
+        BluffHarbour: all
+        BluffHarbourUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - BluffHarbourUITests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
