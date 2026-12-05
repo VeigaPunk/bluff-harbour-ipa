@@ -32,6 +32,12 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var room = ""
     private var inBackground = false
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// The web view's bottom edge: the safe area's bottom, raised by the keyboard while one is up.
+    private var keyboardConstraint: NSLayoutConstraint!
+    /// A software keyboard is at least this tall. Less is the bar iOS keeps reserved under a focused field (a
+    /// hardware keyboard's bar, or what stays after the keyboard was closed with the form bar's tick), which must not
+    /// shrink the stage.
+    private static let minKeyboardHeight: CGFloat = 100
 
     init(launchURL: URL?) {
         super.init(nibName: nil, bundle: nil)
@@ -57,14 +63,19 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         webView = makeWebView()
         webView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webView)
-        // Keyboard-safe like Android's ime padding: the page shrinks above the keyboard so a focused name or room code
-        // field stays visible. Without a keyboard the guide sits on the safe area's bottom.
+        // Keyboard-safe like Android's ime padding: the web view ends at the keyboard, so the page shrinks above it and
+        // a focused name or room code field stays visible. Driven by the keyboard notifications rather than
+        // keyboardLayoutGuide: after the keyboard closes, the guide can stay raised by the form bar's height.
+        keyboardConstraint = webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            keyboardConstraint,
         ])
+        for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: name, object: nil)
+        }
 
         if launchArguments.contains("-BHResetData") {
             // Test hook: first-run state (no settings, record or rejoin secret) before the first page load.
@@ -94,6 +105,22 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let alerts = queuedAlerts
         queuedAlerts = []
         for alert in alerts { show(alert) }
+    }
+
+    @objc private func keyboardChanged(_ note: Notification) {
+        var overlap: CGFloat = 0
+        if note.name != UIResponder.keyboardWillHideNotification,
+           let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue,
+           let window = view.window {
+            let frame = view.convert(end, from: window.screen.coordinateSpace)
+            overlap = max(0, view.bounds.maxY - frame.minY)
+        }
+        let inset = overlap < Self.minKeyboardHeight ? 0 : max(0, overlap - view.safeAreaInsets.bottom)
+        Log.notice("keyboard: \(note.name.rawValue) overlap \(Int(overlap)) -> inset \(Int(inset))")
+        guard keyboardConstraint.constant != -inset else { return }
+        keyboardConstraint.constant = -inset
+        let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        UIView.animate(withDuration: duration) { self.view.layoutIfNeeded() }
     }
 
     override var prefersStatusBarHidden: Bool { true }
