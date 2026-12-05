@@ -4,17 +4,21 @@ iOS port of [Bluff Harbour](https://veigapunk.github.io/bluff-harbour-online/) (
 
 What is ported, what is adapted to iOS and why: [`docs/PARITY.md`](docs/PARITY.md).
 
-## Install (sideload)
+## Get the app
 
-The IPA is ad-hoc signed and carries no entitlements; a sideloading tool re-signs it with your own Apple ID. A free Apple ID is enough. iOS 16.0 or later.
+> [!IMPORTANT]
+> **[Download bluff-harbour.ipa](https://github.com/VeigaPunk/bluff-harbour-ipa/releases/latest/download/bluff-harbour.ipa)**.
+> Always the latest release; iOS 16.0 or later. This repository is private, so open the link in a browser signed in to a GitHub account that has access. [Release notes and checksums](https://github.com/VeigaPunk/bluff-harbour-ipa/releases).
 
-1. Download `bluff-harbour.ipa` from this repository's release `v0.1.0-proto`.
-2. Install it with one of:
+Then load the file with any sideloading tool that takes an `.ipa` (IPA Pal, AltStore Classic, SideStore, Sideloadly):
+
+1. Download `bluff-harbour.ipa` on the phone (Safari saves it to Files › Downloads) or on the computer that runs the tool.
+2. In the tool, add the IPA and let it sign and install:
    - **AltStore Classic / SideStore**: open the app on the phone → My Apps → **+** → pick `bluff-harbour.ipa`.
    - **Sideloadly** (Windows/macOS): connect the phone, drag the IPA in, enter the Apple ID, Start.
-3. First launch: Settings → General → VPN & Device Management → trust your Apple ID's developer profile. On iOS 16+ also turn on Settings → Privacy & Security → Developer Mode if the tool asks.
+3. If iOS will not open the app: Settings → General → VPN & Device Management → trust the developer profile, and turn on Settings → Privacy & Security → Developer Mode if asked.
 
-With a free Apple ID the signature lasts 7 days; AltStore/SideStore refresh it, with Sideloadly reinstall over the old copy (saved settings and record are kept). The tool may change the bundle identifier (it appends your team id); the app does not depend on it.
+The IPA is ad-hoc signed and carries no entitlements, so the tool can sign it with any account; a free Apple ID is enough. With a free Apple ID the signature lasts 7 days; AltStore/SideStore refresh it, with Sideloadly reinstall over the old copy (saved settings and record are kept). The tool may change the bundle identifier (it appends your team id); the app does not depend on it.
 
 Invite links from friends (`https://veigapunk.github.io/bluff-harbour-online/?room=CODE`) open in Safari, where the web game joins the same table. To join in the app instead: **Join lobby** → type the six-character code or paste the whole link; `bluffharbour://join?room=CODE` also opens the app.
 
