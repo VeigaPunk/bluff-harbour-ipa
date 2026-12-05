@@ -200,9 +200,10 @@ final class BluffHarbourUITests: XCTestCase {
         }
         app.open(link)
 
-        // The client rejoins on its own with the saved seat and name; otherwise accept the join screen (or the app's
-        // "Join table?" question, should a lobby still be live). The join screen shows first even when the client is
-        // about to rejoin, so it is answered only once it has stayed up for 4 s: a tap must not land as it goes.
+        // The client rejoins on its own with the saved seat and name, some seconds after its join screen shows (it
+        // waits for the signalling server); otherwise accept the join screen (or the app's "Join table?" question,
+        // should a lobby still be live). Only a join screen still up after 20 s is answered, and until then only
+        // `exists` is asked of its button: any other query on a button that has just gone fails the test.
         var joinTapped = false
         var joinShownSince: Date?
         try require("\(webHost) in the app's lobby after \(link.absoluteString)", 120) {
@@ -214,14 +215,14 @@ final class BluffHarbourUITests: XCTestCase {
             }
             if shows(app, webHost) && button(app, "Leave").exists { return true }
             let join = button(app, "Join")
-            guard !joinTapped, join.exists, join.isEnabled, join.isHittable else {
+            guard !joinTapped, join.exists else {
                 joinShownSince = nil
                 return false
             }
             let since = joinShownSince ?? Date()
             joinShownSince = since
-            guard Date().timeIntervalSince(since) >= 4 else { return false }
-            print("note: the join screen stayed up; answering it")
+            guard Date().timeIntervalSince(since) >= 20, join.isEnabled, join.isHittable else { return false }
+            print("note: the join screen stayed up 20 s; answering it")
             let name = field(app, placeholder: "Your name")
             if name.exists && fieldText(name) != appPlayer {
                 enter(appPlayer, into: name, app: app, submit: true)
