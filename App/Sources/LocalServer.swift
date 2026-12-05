@@ -417,7 +417,9 @@ final class LocalServer {
 
     private func responseSent(_ connection: Connection) {
         let line = "http: \(connection.summary) -> \(connection.status)"
-        if connection.status >= 400 { Log.notice(line) } else { Log.debug(line) }
+        // A missing file is routine (the game probes for optional tracks on every load); a malformed or refused
+        // request is not.
+        if connection.status >= 400 && connection.status != 404 { Log.notice(line) } else { Log.debug(line) }
         if let write = connection.writeSource {
             connection.writeSource = nil
             write.cancel()

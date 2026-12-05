@@ -160,16 +160,20 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     /// Fades the splash out once, a moment after the first page load finishes so the page's first frame is up.
-    /// `-BHHoldSplash` (UI-test hook) keeps it 4 s longer so a screenshot can catch it.
+    /// `-BHHoldSplash` (UI-test hook) keeps it 4 s longer so a screenshot can catch it. The fade is started only when
+    /// the wait is over (not as a delayed animation, which drops the alpha at once), so until it starts the splash is
+    /// still reported as on screen and a test waiting for it to go sees the page right after.
     private func dismissSplash() {
         guard let cover = splash else { return }
         splash = nil
         let delay: TimeInterval = launchArguments.contains("-BHHoldSplash") ? 4 : 0.15
-        UIView.animate(withDuration: 0.25, delay: delay, options: [.beginFromCurrentState], animations: {
-            cover.alpha = 0
-        }, completion: { _ in
-            cover.removeFromSuperview()
-        })
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            UIView.animate(withDuration: 0.25, animations: {
+                cover.alpha = 0
+            }, completion: { _ in
+                cover.removeFromSuperview()
+            })
+        }
     }
 
     override var prefersStatusBarHidden: Bool { true }

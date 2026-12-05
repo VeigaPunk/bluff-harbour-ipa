@@ -201,8 +201,10 @@ final class BluffHarbourUITests: XCTestCase {
         app.open(link)
 
         // The client rejoins on its own with the saved seat and name; otherwise accept the join screen (or the app's
-        // "Join table?" question, should a lobby still be live).
+        // "Join table?" question, should a lobby still be live). The join screen shows first even when the client is
+        // about to rejoin, so it is answered only once it has stayed up for 4 s: a tap must not land as it goes.
         var joinTapped = false
+        var joinShownSince: Date?
         try require("\(webHost) in the app's lobby after \(link.absoluteString)", 120) {
             let alert = app.alerts.firstMatch
             if alert.exists {
@@ -212,15 +214,21 @@ final class BluffHarbourUITests: XCTestCase {
             }
             if shows(app, webHost) && button(app, "Leave").exists { return true }
             let join = button(app, "Join")
-            if !joinTapped && join.exists && join.isEnabled && join.isHittable {
-                let name = field(app, placeholder: "Your name")
-                if name.exists && fieldText(name) != appPlayer {
-                    enter(appPlayer, into: name, app: app, submit: true)
-                } else {
-                    join.tap()
-                }
-                joinTapped = true
+            guard !joinTapped, join.exists, join.isEnabled, join.isHittable else {
+                joinShownSince = nil
+                return false
             }
+            let since = joinShownSince ?? Date()
+            joinShownSince = since
+            guard Date().timeIntervalSince(since) >= 4 else { return false }
+            print("note: the join screen stayed up; answering it")
+            let name = field(app, placeholder: "Your name")
+            if name.exists && fieldText(name) != appPlayer {
+                enter(appPlayer, into: name, app: app, submit: true)
+            } else {
+                join.tap()
+            }
+            joinTapped = true
             return false
         }
         _ = poll(30, until: { BluffHarbourUITests.read(dir, "web-saw-app-2.txt") != nil })
