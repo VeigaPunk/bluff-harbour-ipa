@@ -153,7 +153,7 @@ async function waitPage(page, what, pred, ms = 30000, abortOn = []) {
     if (last && pred(last)) return last;
     const gaveUp = abortOn.find(has);
     if (gaveUp) throw new Error(`the app wrote ${gaveUp} before ${what}`);
-    if (abortOn.length && stopped()) throw new Error(`the UI test run ended before ${what}`);
+    if (stopped()) throw new Error(`the UI test run ended before ${what}`);
     await sleep(300);
   }
   throw new Error(`timed out waiting for ${what} (screen ${last?.screen}, room ${JSON.stringify(last?.room)})`);
@@ -248,7 +248,8 @@ try {
     if (pageErrors.length) throw new Error(pageErrors.join(' | '));
   });
 } finally {
-  await browser.close().catch(() => {});
+  // Bounded: a wedged browser must not keep the CI step waiting.
+  await Promise.race([browser.close().catch(() => {}), sleep(10000)]);
 }
 
 const failed = results.filter(r => !r[1]).length;

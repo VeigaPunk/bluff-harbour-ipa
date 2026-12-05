@@ -22,6 +22,8 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     /// The room code the next page load opens with (an invite that arrived before the page could load).
     private var pendingRoom: String?
     private var resetPending = false
+    /// Start-page loads that failed in a row; sets the retry back-off, cleared when a page commits.
+    private var loadFailures = 0
     private var diagnosticsScheduled = false
     private var queuedAlerts: [UIAlertController] = []
 
@@ -69,13 +71,15 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
             resetPending = true
             let store = WKWebsiteDataStore.default()
             store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
+                Log.notice("web: website data removed (-BHResetData)")
                 guard let self = self else { return }
                 self.resetPending = false
                 self.loadIfReady()
             }
         }
 
-        server.onReady = { [weak self] _ in
+        server.onReady = { [weak self] port in
+            Log.notice("web: server ready on port \(port)")
             self?.loadIfReady()
         }
         server.start()
@@ -163,6 +167,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         pendingRoom = nil
         loadedPort = server.port
+        Log.notice("web: load \(url.absoluteString)")
         webView.load(URLRequest(url: url))
     }
 
@@ -315,22 +320,35 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     /// Android shouldOverrideUrlLoading: only the app's own pages load here. A link the player tapped elsewhere opens
     /// outside the app (http, https, mailto); scripted navigation elsewhere is dropped.
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else {
+            Log.notice("web: policy (no url) -> cancel")
             decisionHandler(.cancel)
             return
         }
         if isAppURL(url) || url.absoluteString == "about:blank" {
+            Log.notice("web: policy \(url.absoluteString) -> allow")
             decisionHandler(.allow)
             return
         }
+        Log.notice("web: policy \(url.absoluteString) -> cancel (type \(navigationAction.navigationType.rawValue))")
         decisionHandler(.cancel)
         if navigationAction.navigationType == .linkActivated, navigationAction.targetFrame?.isMainFrame ?? true {
             openExternally(url)
         }
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        Log.notice("web: provisional navigation started \(webView.url?.absoluteString ?? "-")")
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        Log.notice("web: committed \(webView.url?.absoluteString ?? "-")")
+        loadFailures = 0
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Log.notice("web: finished \(webView.url?.absoluteString ?? "-")")
         webView.scrollView.pinchGestureRecognizer?.isEnabled = false
         if launchArguments.contains("-BHDiagnostics"), !diagnosticsScheduled {
             diagnosticsScheduled = true
@@ -340,26 +358,46 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        Log.notice("web: navigation failed \(Self.describe(error))")
+    }
+
+    /// The start page did not load (for example the server was torn down while the app was suspended): restart the
+    /// server if needed and load again, waiting 1 s, 2 s, 4 s, 8 s, then 10 s between tries.
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        // The page could not reach the server (torn down while suspended): restart it and load again.
+        Log.notice("web: provisional navigation failed \(Self.describe(error))")
         let nsError = error as NSError
-        guard nsError.domain == NSURLErrorDomain, nsError.code != NSURLErrorCancelled, loadedPort != nil else { return }
+        let failed = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+        // Only our own page is retried: a cancelled navigation or a link elsewhere must not reload the game.
+        guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled),
+              let page = failed, page.scheme == "http", page.host == "127.0.0.1", loadedPort != nil
+        else { return }
         loadedPort = nil
         // Keep an invite the failed load carried.
-        if pendingRoom == nil, let failed = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
-           let room = URLComponents(url: failed, resolvingAgainstBaseURL: false)?.queryItems?
+        if pendingRoom == nil,
+           let room = URLComponents(url: page, resolvingAgainstBaseURL: false)?.queryItems?
                .first(where: { $0.name == "room" })?.value,
            case .room(let code) = Invite.normalize(room) {
             pendingRoom = code
         }
+        loadFailures += 1
+        let delay = Double(min(10, 1 << min(loadFailures - 1, 4)))
+        Log.notice("web: start page failed \(loadFailures) time(s); retrying in \(Int(delay)) s")
         server.ensureRunning()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.loadIfReady()
         }
     }
 
+    private static func describe(_ error: Error) -> String {
+        let nsError = error as NSError
+        let url = (nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString ?? "-"
+        return "\(nsError.domain) \(nsError.code) \"\(nsError.localizedDescription)\" url \(url)"
+    }
+
     /// Android onRenderProcessGone: the web content process died (crash or memory pressure), start over.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Log.notice("web: web content process terminated; reloading")
         loadedPort = nil
         room = ""
         endBackgroundTask()
@@ -374,6 +412,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url else { return nil }
         if isAppURL(url) {
+            Log.notice("web: load \(url.absoluteString) (from a new-window request)")
             webView.load(navigationAction.request)
         } else {
             openExternally(url)
@@ -442,12 +481,14 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func writeDiagnostics() {
         let port = Int(server.port ?? 0)
+        Log.notice("web: running the diagnostics probe")
         webView.callAsyncJavaScript(Self.diagnosticsProbe, arguments: ["serverPort": port], in: nil, in: .page) { result in
             let json: String
             switch result {
             case .success(let value):
                 json = value as? String ?? "{\"error\": \"probe returned no string\", \"serverPort\": \(port)}"
             case .failure(let error):
+                Log.notice("web: diagnostics probe failed: \(error)")
                 let text = String(describing: error).replacingOccurrences(of: "\\", with: "\\\\")
                     .replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n")
                 json = "{\"error\": \"\(text)\", \"serverPort\": \(port)}"
@@ -458,9 +499,14 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 targets.append(URL(fileURLWithPath: path))
             }
             for target in targets {
-                try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
-                                                         withIntermediateDirectories: true)
-                try? Data(json.utf8).write(to: target, options: .atomic)
+                do {
+                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
+                                                            withIntermediateDirectories: true)
+                    try Data(json.utf8).write(to: target, options: .atomic)
+                    Log.notice("web: diagnostics written to \(target.path)")
+                } catch {
+                    Log.notice("web: diagnostics not written to \(target.path): \(error)")
+                }
             }
         }
     }

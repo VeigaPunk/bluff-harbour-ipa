@@ -5,7 +5,7 @@ import XCTest
 //
 // Environment (xcodebuild passes TEST_RUNNER_<NAME> to the runner as <NAME>; simulator processes can write host paths):
 //   BH_SHOTS_DIR  host directory for PNG copies of every screenshot (each is also an XCTAttachment kept in the
-//                 result bundle). bh-diagnostics.json from the app's -BHDiagnostics probe lands here too.
+//                 result bundle). The PNGs are the portrait framebuffer; CI rotates them upright afterwards.
 //   BH_E2E_DIR    coordination directory shared with ci/web-peer.mjs (the file protocol is described at the top of
 //                 that script). Unset: the browser-interop parts are skipped with XCTSkip; the screenshots of the
 //                 title, solo table, lobby and join screens are still taken.
@@ -32,31 +32,11 @@ final class BluffHarbourUITests: XCTestCase {
 
     @MainActor
     func test1Title() throws {
-        // First-run state, plus the app's diagnostics probe (it writes ~3 s after the first page load).
-        var env: [String: String] = [:]
-        let report = (BluffHarbourUITests.dir("BH_SHOTS_DIR") ?? BluffHarbourUITests.dir("BH_E2E_DIR"))?.appendingPathComponent("bh-diagnostics.json")
-        if let report = report {
-            try? FileManager.default.removeItem(at: report)
-            env["BH_DIAGNOSTICS_PATH"] = report.path
-        }
-        let app = launch(reset: true, diagnostics: true, environment: env)
+        // First-run state. (The -BHDiagnostics probe runs in CI's smoke launch before this suite.)
+        let app = launch(reset: true)
         try waitForButton(app, "Play", timeout: 60)
         settle(1.5)
         shot("01-title")
-
-        // Keep the app up until the probe has run; test2 relaunches it.
-        if let report = report, poll(90, until: { FileManager.default.fileExists(atPath: report.path) }) {
-            settle(0.5)
-            let text = (try? String(contentsOf: report, encoding: .utf8)) ?? ""
-            let attachment = XCTAttachment(string: text)
-            attachment.name = "bh-diagnostics.json"
-            attachment.lifetime = .keepAlways
-            add(attachment)
-            print("bh-diagnostics.json: \(text)")
-        } else {
-            print("note: no diagnostics report at a host path; the CI step reads it from the app container")
-            settle(15)
-        }
     }
 
     @MainActor
@@ -250,14 +230,10 @@ final class BluffHarbourUITests: XCTestCase {
     // MARK: - App
 
     @MainActor
-    private func launch(reset: Bool, diagnostics: Bool = false, environment: [String: String] = [:]) -> XCUIApplication {
+    private func launch(reset: Bool) -> XCUIApplication {
         XCUIDevice.shared.orientation = .landscapeLeft
         let app = XCUIApplication()
-        var arguments: [String] = []
-        if reset { arguments.append("-BHResetData") }
-        if diagnostics { arguments.append("-BHDiagnostics") }
-        app.launchArguments = arguments
-        for (key, value) in environment { app.launchEnvironment[key] = value }
+        app.launchArguments = reset ? ["-BHResetData"] : []
         _ = addUIInterruptionMonitor(withDescription: "system permission alert") { alert in
             for label in ["Allow", "Allow While Using App"] {
                 let b = alert.buttons[label]

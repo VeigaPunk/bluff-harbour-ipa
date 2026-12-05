@@ -84,10 +84,14 @@ jobs:
     timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_ENV_HINTS: "1"
       APP_ID: io.github.veigapunk.bluffharbour
+      # The official release zip (universal binary + SettingPresets), checked against the release's published digest.
+      XCODEGEN_VERSION: "2.49.0"
+      XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
+      # Logs of the app's own os_log subsystem, plus errors and faults from its process (WebKit's included).
+      APP_LOG_PREDICATE: >-
+        subsystem == "io.github.veigapunk.bluffharbour"
+        OR (process == "BluffHarbour" AND (messageType == error OR messageType == fault))
     steps:
       - uses: actions/checkout@v7
         with:
@@ -140,11 +144,15 @@ jobs:
           xcrun simctl boot "$udid"
 
       - name: XcodeGen
-        timeout-minutes: 5
+        timeout-minutes: 3
         run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
-          xcodegen --version
-          xcodegen generate
+          zip="$RUNNER_TEMP/xcodegen-$XCODEGEN_VERSION.zip"
+          curl -fsSL --retry 3 -o "$zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $zip" | shasum -a 256 -c -
+          unzip -q -o "$zip" -d "$RUNNER_TEMP"
+          # Run in place: the binary finds ../share/xcodegen/SettingPresets next to itself.
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
 
       - name: Build for device (unsigned, Release, arm64)
         timeout-minutes: 20
@@ -163,73 +171,39 @@ jobs:
         timeout-minutes: 2
         run: python3 tools/check-ipa.py --web-source web-source.txt build/bluff-harbour.ipa
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: ci/package-lock.json
-
-      - name: npm ci (Playwright for the browser player)
-        timeout-minutes: 3
-        working-directory: ci
-        run: npm ci --no-audit --no-fund
-
-      - name: Cache Playwright browsers
-        uses: actions/cache@v6
-        with:
-          path: ~/Library/Caches/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/package-lock.json') }}
-
-      - name: Install Chromium (headless shell)
-        timeout-minutes: 5
-        working-directory: ci
-        run: npx playwright install --only-shell chromium
-
-      - name: Start the browser player (background)
-        id: peer
-        timeout-minutes: 1
+      - name: Build for testing (simulator, Debug)
+        timeout-minutes: 15
         run: |
-          # Exit status goes to a file: a later step waits for it.
-          ( node ci/web-peer.mjs --dir "$BH_E2E" --site "$PUBLIC_SITE" --timeout 35; echo $? > "$BH_OUT/web-peer.exit" ) \
-            > "$BH_OUT/web-peer.log" 2>&1 &
-          sleep 2
-          cat "$BH_OUT/web-peer.log"
+          xcodebuild build-for-testing -project BluffHarbour.xcodeproj -scheme BluffHarbour \
+            -destination "id=$SIM_UDID" -derivedDataPath build/dd -quiet
 
-      - name: UI tests on the simulator
-        timeout-minutes: 35
-        env:
-          TEST_RUNNER_BH_SHOTS_DIR: ${{ runner.temp }}/bh/shots
-          TEST_RUNNER_BH_E2E_DIR: ${{ runner.temp }}/bh/e2e
+      # Fail fast with evidence: one launch with the in-page diagnostics probe before the UI suite and the browser
+      # player run. No report within 60 s fails here; the later steps are skipped, the evidence is still uploaded.
+      - name: Smoke launch (diagnostics probe)
+        id: smoke
+        timeout-minutes: 4
         run: |
-          echo "simulator: $SIM_NAME iOS $SIM_OS ($SIM_UDID)"
-          xcrun simctl bootstatus "$SIM_UDID" -b
-          set +e
-          xcodebuild test -project BluffHarbour.xcodeproj -scheme BluffHarbour \
-            -destination "id=$SIM_UDID" -derivedDataPath build/dd \
-            -resultBundlePath "$BH_OUT/BluffHarbour.xcresult" -parallel-testing-enabled NO 2>&1 \
-            | tee "$BH_OUT/xcodebuild-test.log" \
-            | grep -E --line-buffered 'Test (Case|Suite)|error:|failed|Skipped|skipped|\*\* TEST|Executed|wrote |note: |app room|browser room|bad invite'
-          status=${PIPESTATUS[0]}
-          set -e
-          ls -l "$BH_SHOTS"
-          exit "$status"
-
-      - name: In-app diagnostics (bh-diagnostics.json)
-        if: ${{ !cancelled() && steps.sim.outcome == 'success' }}
-        timeout-minutes: 3
-        run: |
-          container=$(xcrun simctl get_app_container "$SIM_UDID" "$APP_ID" data 2>/dev/null || true)
-          src=""
-          if [ -n "$container" ] && [ -f "$container/Documents/bh-diagnostics.json" ]; then
-            src="$container/Documents/bh-diagnostics.json"
-          elif [ -f "$BH_SHOTS/bh-diagnostics.json" ]; then
-            src="$BH_SHOTS/bh-diagnostics.json"
-          fi
-          if [ -z "$src" ]; then
-            echo "::error::no bh-diagnostics.json in the app container ($container) or $BH_SHOTS"
+          xcrun simctl bootstatus "$SIM_UDID" -b >/dev/null
+          xcrun simctl install "$SIM_UDID" build/dd/Build/Products/Debug-iphonesimulator/BluffHarbour.app
+          data=$(xcrun simctl get_app_container "$SIM_UDID" "$APP_ID" data)
+          report="$data/Documents/bh-diagnostics.json"
+          rm -f "$report"
+          trap 'xcrun simctl terminate "$SIM_UDID" "$APP_ID" >/dev/null 2>&1 || true' EXIT
+          xcrun simctl launch "$SIM_UDID" "$APP_ID" -BHResetData -BHDiagnostics || echo "::error::simctl launch failed"
+          waited=0
+          while [ ! -s "$report" ] && [ "$waited" -lt 60 ]; do sleep 1; waited=$((waited + 1)); done
+          sleep 1
+          xcrun simctl io "$SIM_UDID" screenshot "$BH_SHOTS/smoke-launch.png" || true
+          xcrun simctl spawn "$SIM_UDID" log show --last 5m --style compact --info --debug \
+            --predicate "$APP_LOG_PREDICATE" > "$BH_OUT/app-smoke.log" 2>&1 || true
+          echo "== app log (smoke launch)"
+          cat "$BH_OUT/app-smoke.log"
+          if [ ! -s "$report" ]; then
+            echo "::error::the app wrote no bh-diagnostics.json within 60 s (the page did not load or the probe failed); see app-smoke.log and smoke-launch.png"
             exit 1
           fi
-          cp "$src" "$BH_OUT/bh-diagnostics.json"
+          echo "== bh-diagnostics.json after ${waited} s"
+          cp "$report" "$BH_OUT/bh-diagnostics.json"
           python3 - "$BH_OUT/bh-diagnostics.json" <<'PY'
           import json, sys
           d = json.load(open(sys.argv[1]))
@@ -239,8 +213,8 @@ jobs:
                      ("rtcOffer", d.get("rtcOffer") == "ok", d.get("rtcOffer"))]
           tests = d.get("selfTests")
           if isinstance(tests, dict) and tests:
-              checks += [(f"selfTests.{k}", isinstance(v, dict) and v.get("pass") is True, (v or {}).get("detail") if isinstance(v, dict) else v)
-                         for k, v in tests.items()]
+              checks += [(f"selfTests.{k}", isinstance(v, dict) and v.get("pass") is True,
+                          v.get("detail") if isinstance(v, dict) else v) for k, v in tests.items()]
           else:
               checks.append(("selfTests", False, tests))
           bad = 0
@@ -252,16 +226,91 @@ jobs:
           sys.exit(1 if bad else 0)
           PY
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ci/package-lock.json
+
+      - name: npm ci (Playwright for the browser player)
+        timeout-minutes: 3
+        working-directory: ci
+        run: npm ci --no-audit --no-fund
+
+      # The image's Google Chrome when present (no download); otherwise Playwright's headless shell, cached.
+      - name: Browser for the player
+        id: browser
+        timeout-minutes: 1
+        run: |
+          chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          if [ -x "$chrome" ]; then
+            echo "CHROMIUM=$chrome" >> "$GITHUB_ENV"
+            echo "system=true" >> "$GITHUB_OUTPUT"
+            "$chrome" --version || true
+          else
+            echo "system=false" >> "$GITHUB_OUTPUT"
+            echo "no Google Chrome on the image: Playwright's headless shell is used"
+          fi
+
+      - name: Restore Playwright browsers
+        id: pwcache
+        if: steps.browser.outputs.system != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/package-lock.json') }}
+
+      - name: Install Chromium (headless shell)
+        if: steps.browser.outputs.system != 'true'
+        timeout-minutes: 8
+        working-directory: ci
+        run: npx playwright install --only-shell chromium
+
+      - name: Save Playwright browsers
+        if: steps.browser.outputs.system != 'true' && steps.pwcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: ${{ steps.pwcache.outputs.cache-primary-key }}
+
+      - name: Start the browser player (background)
+        id: peer
+        timeout-minutes: 1
+        run: |
+          # The subshell runs without errexit, so the exit status reaches the file even when the player fails.
+          ( set +e; node ci/web-peer.mjs --dir "$BH_E2E" --site "$PUBLIC_SITE" --timeout 30
+            echo $? > "$BH_OUT/web-peer.exit" ) > "$BH_OUT/web-peer.log" 2>&1 &
+          sleep 2
+          cat "$BH_OUT/web-peer.log"
+
+      - name: UI tests on the simulator
+        timeout-minutes: 30
+        env:
+          TEST_RUNNER_BH_SHOTS_DIR: ${{ runner.temp }}/bh/shots
+          TEST_RUNNER_BH_E2E_DIR: ${{ runner.temp }}/bh/e2e
+        run: |
+          echo "simulator: $SIM_NAME iOS $SIM_OS ($SIM_UDID)"
+          set +e
+          xcodebuild test-without-building -project BluffHarbour.xcodeproj -scheme BluffHarbour \
+            -destination "id=$SIM_UDID" -derivedDataPath build/dd -collect-test-diagnostics never \
+            -resultBundlePath "$BH_OUT/BluffHarbour.xcresult" -parallel-testing-enabled NO 2>&1 \
+            | tee "$BH_OUT/xcodebuild-test.log" \
+            | grep -E --line-buffered 'Test (Case|Suite)|error:|failed|Skipped|skipped|\*\* TEST|Executed|wrote |note: |tapping |app room|browser room|bad invite'
+          status=${PIPESTATUS[0]}
+          set -e
+          ls -l "$BH_SHOTS"
+          exit "$status"
+
       - name: Browser player result
         if: ${{ !cancelled() && steps.peer.outcome == 'success' }}
-        timeout-minutes: 6
+        timeout-minutes: 2
         run: |
-          # The UI tests are over: the player stops waiting for app files and reports.
+          # The UI tests are over: the player stops waiting for app files, reports and exits within seconds.
           touch "$BH_E2E/stop"
-          for _ in $(seq 1 300); do [ -f "$BH_OUT/web-peer.exit" ] && break; sleep 1; done
+          for _ in $(seq 1 60); do [ -f "$BH_OUT/web-peer.exit" ] && break; sleep 1; done
           cat "$BH_OUT/web-peer.log"
           if [ ! -f "$BH_OUT/web-peer.exit" ]; then
-            echo "::error::ci/web-peer.mjs did not finish"
+            echo "::error::ci/web-peer.mjs did not finish within 60 s of the stop file"
             exit 1
           fi
           code=$(cat "$BH_OUT/web-peer.exit")
@@ -269,6 +318,30 @@ jobs:
             echo "::error::ci/web-peer.mjs failed (exit $code)"
             exit 1
           fi
+
+      - name: App log for the run
+        if: ${{ always() && env.SIM_UDID != '' }}
+        timeout-minutes: 3
+        run: |
+          xcrun simctl spawn "$SIM_UDID" log show --last 30m --style compact --info --debug \
+            --predicate "$APP_LOG_PREDICATE" > "$BH_OUT/app.log" 2>&1 || true
+          echo "$(wc -l < "$BH_OUT/app.log") lines in app.log; the last 100:"
+          tail -n 100 "$BH_OUT/app.log"
+
+      # XCUIScreen and simctl screenshots are the portrait framebuffer. The tests hold the device in landscapeLeft
+      # (top edge, with the Dynamic Island, on the left; home indicator on the right), so a quarter turn
+      # counter-clockwise (sips -r 270, sips turns clockwise) brings them upright.
+      - name: Rotate screenshots upright
+        if: ${{ always() && env.BH_SHOTS != '' }}
+        timeout-minutes: 2
+        run: |
+          for png in "$BH_SHOTS"/*.png; do
+            [ -f "$png" ] || continue
+            w=$(sips -g pixelWidth "$png" | awk '/pixelWidth/ {print $2}')
+            h=$(sips -g pixelHeight "$png" | awk '/pixelHeight/ {print $2}')
+            if [ "$h" -gt "$w" ]; then sips -r 270 "$png" >/dev/null; fi
+            echo "$(basename "$png"): $(sips -g pixelWidth -g pixelHeight "$png" | awk '/pixel/ {printf "%s ", $2}')"
+          done
 
       - name: Pack the result bundle
         if: always()
@@ -305,6 +378,8 @@ jobs:
           name: diagnostics
           path: |
             ${{ runner.temp }}/bh/bh-diagnostics.json
+            ${{ runner.temp }}/bh/app-smoke.log
+            ${{ runner.temp }}/bh/app.log
             ${{ runner.temp }}/bh/web-peer.log
             ${{ runner.temp }}/bh/e2e/web-console.log
             ${{ runner.temp }}/bh/xcodebuild-test.log

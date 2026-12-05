@@ -1,5 +1,9 @@
 import Foundation
-import Network
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// Serves the bundled web game (BluffHarbour.app/Web/) read-only over loopback HTTP at http://127.0.0.1:<port>/.
 ///
@@ -7,11 +11,12 @@ import Network
 /// and http://127.0.0.1 is a secure context in WebKit (ES modules, WebRTC, clipboard). This plays the part of the
 /// Android app's WebViewAssetLoader: bundled files only, and a missing file is a 404, never a network request.
 ///
-/// Port policy: 48211, or 48212-48219 when it is taken. The port in use is remembered and preferred on the next
-/// start, because the origin (and with it localStorage: settings, record, lobby rejoin secret) includes the port.
+/// Plain POSIX sockets, so the same file runs and is checked on Linux. Port policy: 48211, or 48212-48219 when it is
+/// taken. The port in use is remembered and tried first on the next start, because the origin (and with it
+/// localStorage: settings, record, lobby rejoin secret) includes the port.
 ///
-/// Threading: the listener's bookkeeping (`port`, `listener`, `onReady`) lives on the main queue; sockets and file
-/// reads run on a private serial queue.
+/// Threading: `port`, `onReady` and the listening socket's bookkeeping belong to the main queue. Accepting runs on a
+/// serial queue, each connection on a concurrent one (one request, one response, then close).
 final class LocalServer {
     static let ports: ClosedRange<UInt16> = 48211...48219
     private static let portKey = "BHServerPort"
@@ -34,209 +39,345 @@ final class LocalServer {
         "ico": "image/x-icon",
     ]
 
-    /// Main queue: the listener is ready on this port (also after a restart).
+    /// Main queue: the server listens on this port (after the first start and after every restart).
     var onReady: ((UInt16) -> Void)?
-    /// Main queue: the port of the ready listener, nil while (re)starting.
+    /// Main queue: the port being listened on, nil while (re)starting.
     private(set) var port: UInt16?
 
     private let root: URL
     private let rootPrefix: String
-    private let queue = DispatchQueue(label: "io.github.veigapunk.bluffharbour.http")
+    private let acceptQueue = DispatchQueue(label: "io.github.veigapunk.bluffharbour.http.accept")
+    private let connectionQueue = DispatchQueue(label: "io.github.veigapunk.bluffharbour.http.connection",
+                                                attributes: .concurrent)
 
     // Main queue only.
-    private var listener: NWListener?
-    private var order: [UInt16] = []
-    private var orderIndex = 0
-    private var tries = 0
+    private var listening: Listening?
     private var generation = 0
-    private var probeConnection: NWConnection?
+    private var probing = false
 
-    /// Server queue only: open connections, held until they are cancelled.
-    private var connections: [ObjectIdentifier: NWConnection] = [:]
+    /// One listening socket and the dispatch source accepting on it. A watched descriptor must stay open until its
+    /// source is cancelled, so the cancel handler closes it and then runs `afterClose`.
+    private final class Listening {
+        let fd: Int32
+        let port: UInt16
+        let source: DispatchSourceRead
+        var afterClose: (() -> Void)?
+        /// Accept queue only: events in a row whose accept failed with ECONNABORTED.
+        var abortedInARow = 0
+
+        init(fd: Int32, port: UInt16, source: DispatchSourceRead) {
+            self.fd = fd
+            self.port = port
+            self.source = source
+        }
+    }
 
     init(root: URL) {
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
         rootPrefix = self.root.path + "/"
     }
 
-    // MARK: - Listener
+    // MARK: - Listening (main queue)
 
-    /// (Re)starts listening, trying the remembered port first.
+    /// (Re)starts listening, trying the remembered port first. Binding is synchronous: when a port is free, `port` is
+    /// set on return and `onReady` follows on the main queue.
     func start() {
+        generation += 1
         let saved = UInt16(clamping: UserDefaults.standard.integer(forKey: Self.portKey))
         let preferred = Self.ports.contains(saved) ? saved : Self.ports.lowerBound
-        order = [preferred] + Self.ports.filter { $0 != preferred }
-        orderIndex = 0
-        tries = 0
-        generation += 1
-        listen()
-    }
-
-    /// After returning to the foreground: iOS may have reclaimed a suspended app's listening socket, so restart unless
-    /// the listener is ready and actually accepts a connection.
-    func ensureRunning() {
-        guard let listener = listener else { start(); return }
-        switch listener.state {
-        case .setup:
-            break // still starting; its state handler takes over
-        case .ready:
-            if let port = port { probe(port) } else { start() }
-        default:
-            start()
+        stopListening { [weak self] in
+            self?.bindFirstFree(preferring: preferred)
         }
     }
 
-    private func listen() {
-        listener?.cancel()
-        listener = nil
-        port = nil
-        let candidate = order[orderIndex]
-        let params = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
-        params.requiredInterfaceType = .loopback
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: candidate)!)
-        params.acceptLocalOnly = true
-        // Rebinding the same port right after our own previous listener closed (TIME_WAIT) must not fail.
-        params.allowLocalEndpointReuse = true
-        let next: NWListener
-        do {
-            next = try NWListener(using: params)
-        } catch {
-            bindFailed()
+    /// After returning to the foreground: iOS can reclaim the sockets of a suspended app, leaving a listening
+    /// descriptor that never accepts again. Test-connects to the port (off the main queue) and, when that fails,
+    /// closes the socket and listens again on the same port so the page keeps its origin.
+    func ensureRunning() {
+        guard let current = listening else {
+            start()
             return
         }
-        listener = next
-        next.newConnectionHandler = { [weak self] connection in
-            self?.accept(connection)
-        }
-        next.stateUpdateHandler = { [weak self, weak next] state in
+        guard !probing else { return }
+        probing = true
+        let port = current.port
+        // Holds the server for at most the probe's 1.5 s.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = LocalServer.canConnect(port: port)
             DispatchQueue.main.async {
-                guard let self = self, let next = next, self.listener === next else { return }
-                self.listenerChanged(state, port: candidate)
+                self.probeFinished(current, ok: ok)
             }
         }
-        next.start(queue: queue)
     }
 
-    private func listenerChanged(_ state: NWListener.State, port candidate: UInt16) {
-        switch state {
-        case .ready:
+    private func probeFinished(_ current: Listening, ok: Bool) {
+        probing = false
+        if ok {
+            Log.notice("http: port \(current.port) still accepts connections")
+        } else if listening === current {
+            Log.notice("http: port \(current.port) no longer accepts connections; restarting the listener")
+            relisten(current)
+        }
+    }
+
+    /// Closes `current` and binds again, its own port first.
+    private func relisten(_ current: Listening) {
+        guard listening === current else { return }
+        generation += 1
+        stopListening { [weak self] in
+            self?.bindFirstFree(preferring: current.port)
+        }
+    }
+
+    /// Cancels the current source; `next` runs on the main queue once its socket is closed (at once when there is
+    /// none), so the same port can be bound again.
+    private func stopListening(then next: @escaping () -> Void) {
+        guard let current = listening else {
+            next()
+            return
+        }
+        listening = nil
+        port = nil
+        current.afterClose = { DispatchQueue.main.async(execute: next) }
+        current.source.cancel()
+    }
+
+    private func bindFirstFree(preferring preferred: UInt16) {
+        guard listening == nil else { return }
+        for candidate in [preferred] + Self.ports.filter({ $0 != preferred }) {
+            let (fd, error) = Self.openListener(port: candidate)
+            guard fd >= 0 else {
+                Log.notice("http: bind 127.0.0.1:\(candidate) failed: errno \(error) (\(String(cString: strerror(error))))")
+                continue
+            }
+            Log.notice("http: listening on 127.0.0.1:\(candidate)")
+            listening = makeListening(fd: fd, port: candidate)
             port = candidate
-            tries = 0
             UserDefaults.standard.set(Int(candidate), forKey: Self.portKey)
-            onReady?(candidate)
-        case .waiting, .failed:
-            let wasServing = port != nil
-            listener?.cancel()
-            listener = nil
-            port = nil
-            // Torn down after serving (for example while suspended): the same port again, so the page keeps its origin.
-            if wasServing { start() } else { bindFailed() }
-        default:
-            break
-        }
-    }
-
-    /// Up to three tries per port (our own previous socket may still be closing), then the next port; after a full
-    /// round, a pause and the remembered port again.
-    private func bindFailed() {
-        tries += 1
-        var delay = 0.3
-        if tries >= 3 {
-            tries = 0
-            orderIndex += 1
-            if orderIndex == order.count {
-                orderIndex = 0
-                delay = 2
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.port == candidate else { return }
+                self.onReady?(candidate)
             }
+            return
         }
+        Log.notice("http: no free port in \(Self.ports.lowerBound)-\(Self.ports.upperBound); retrying in 1 s")
         let scheduled = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self, self.generation == scheduled, self.listener == nil else { return }
-            self.listen()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self = self, self.generation == scheduled else { return }
+            self.bindFirstFree(preferring: preferred)
         }
     }
 
-    /// Connects to our own port; a listener that does not answer within 1.5 s is restarted.
-    private func probe(_ port: UInt16) {
-        guard probeConnection == nil else { return }
-        let connection = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
-        probeConnection = connection
-        connection.stateUpdateHandler = { [weak self, weak connection] state in
-            let ok: Bool
-            switch state {
-            case .ready: ok = true
-            case .waiting, .failed: ok = false
-            default: return
+    private func makeListening(fd: Int32, port: UInt16) -> Listening {
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        let current = Listening(fd: fd, port: port, source: source)
+        source.setEventHandler { [weak self, weak current] in
+            guard let self = self, let current = current else { return }
+            self.acceptPending(on: current)
+        }
+        // Holds `current` until the source is done with it; GCD releases the handlers after cancellation.
+        source.setCancelHandler {
+            close(current.fd)
+            current.afterClose?()
+            current.afterClose = nil
+        }
+        source.resume()
+        return current
+    }
+
+    // MARK: - Accepting (accept queue)
+
+    private func acceptPending(on current: Listening) {
+        while true {
+            let client = accept(current.fd, nil, nil)
+            if client >= 0 {
+                current.abortedInARow = 0
+                Self.configureConnection(client)
+                connectionQueue.async { [weak self] in
+                    guard let self = self else {
+                        close(client)
+                        return
+                    }
+                    self.serve(client)
+                }
+                continue
             }
-            DispatchQueue.main.async {
-                guard let connection = connection else { return }
-                self?.probeSettled(connection, ok: ok)
+            let error = errno
+            if error == EINTR { continue }
+            if error == EAGAIN || error == EWOULDBLOCK { return }
+            // A client that gave up before accept: wait for the next event. A socket that only ever says so is dead.
+            if error == ECONNABORTED {
+                current.abortedInARow += 1
+                if current.abortedInARow < 32 { return }
             }
-        }
-        connection.start(queue: queue)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak connection] in
-            guard let connection = connection else { return }
-            self?.probeSettled(connection, ok: false)
-        }
-    }
-
-    private func probeSettled(_ connection: NWConnection, ok: Bool) {
-        guard probeConnection === connection else { return }
-        probeConnection = nil
-        connection.cancel()
-        if !ok { start() }
-    }
-
-    // MARK: - Connections (server queue)
-
-    private func accept(_ connection: NWConnection) {
-        let id = ObjectIdentifier(connection)
-        connections[id] = connection
-        connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .waiting, .failed:
-                connection.cancel()
-            case .cancelled:
-                connection.stateUpdateHandler = nil
-                self?.connections[id] = nil
-            default:
-                break
+            Log.notice("http: accept on port \(current.port) failed: errno \(error) (\(String(cString: strerror(error)))); restarting the listener")
+            DispatchQueue.main.async { [weak self] in
+                self?.relisten(current)
             }
+            return
         }
-        connection.start(queue: queue)
-        // WebKit opens speculative connections it may never use; none outlives 30 s.
-        queue.asyncAfter(deadline: .now() + 30) { connection.cancel() }
-        receive(connection, buffer: Data())
     }
 
-    /// Reads until the end of the request head ("\r\n\r\n"), however the bytes are split; a request body is never read.
-    private func receive(_ connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
-            guard let self = self else { connection.cancel(); return }
-            var buffer = buffer
-            if let data = data { buffer.append(data) }
-            if let end = buffer.range(of: LocalServer.headerEnd) {
-                let head = String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self)
-                self.send(self.reply(to: head), on: connection)
-            } else if buffer.count > LocalServer.maxHeaderBytes {
-                self.send(LocalServer.plain(431), on: connection)
-            } else if isComplete || error != nil {
-                connection.cancel()
+    // MARK: - Connections (connection queue)
+
+    /// One request, one response, then close. A request body is never read.
+    private func serve(_ fd: Int32) {
+        defer {
+            shutdown(fd, Int32(SHUT_WR))
+            close(fd)
+        }
+        guard let head = Self.readHead(fd) else { return }
+        let response = head.isEmpty ? Self.plain(431) : reply(to: head)
+        // "\r\n" is one Character in Swift, so split on the string, not on characters.
+        let requestLine = head.isEmpty ? "(header over \(Self.maxHeaderBytes) bytes)"
+            : String((head.components(separatedBy: "\r\n").first ?? "").prefix(300))
+        if Self.writeAll(fd, response.data) {
+            Log.notice("http: \(requestLine) -> \(response.status), \(response.data.count) bytes")
+        } else {
+            let error = errno
+            Log.notice("http: \(requestLine) -> \(response.status), write failed: errno \(error)")
+        }
+    }
+
+    /// The request head up to "\r\n\r\n", however the bytes are split; "" when it outgrows the cap; nil when the
+    /// peer closed, timed out or failed first.
+    private static func readHead(_ fd: Int32) -> String? {
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let count = recv(fd, &chunk, chunk.count, 0)
+            if count > 0 {
+                buffer.append(contentsOf: chunk[0..<count])
+                if let end = buffer.range(of: headerEnd) {
+                    guard end.lowerBound - buffer.startIndex <= maxHeaderBytes else { return "" }
+                    return String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self)
+                }
+                if buffer.count > maxHeaderBytes { return "" }
+            } else if count < 0 && errno == EINTR {
+                continue
             } else {
-                self.receive(connection, buffer: buffer)
+                return nil
             }
         }
     }
 
-    private func send(_ reply: Data, on connection: NWConnection) {
-        connection.send(content: reply, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
+    /// Writes all of `data`, across partial writes and interruptions.
+    private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
+            guard var next = bytes.baseAddress else { return true }
+            var left = bytes.count
+            while left > 0 {
+                let written = send(fd, next, left, sendFlags)
+                if written > 0 {
+                    next = next.advanced(by: written)
+                    left -= written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    // MARK: - Sockets
+
+    #if canImport(Darwin)
+    private static let streamSocket = SOCK_STREAM
+    private static let sendFlags: Int32 = 0
+    #else
+    private static let streamSocket = Int32(SOCK_STREAM.rawValue)
+    private static let sendFlags = Int32(MSG_NOSIGNAL)
+    #endif
+
+    /// A non-blocking socket listening on 127.0.0.1:`port`, or -1 and the errno.
+    private static func openListener(port: UInt16) -> (fd: Int32, error: Int32) {
+        let fd = socket(AF_INET, streamSocket, 0)
+        guard fd >= 0 else { return (-1, errno) }
+        var one: Int32 = 1
+        // Rebinding our own port right after its previous socket closed (TIME_WAIT) must not fail.
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        let address = loopback(port: port)
+        let bound = withUnsafePointer(to: address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 64) == 0 else {
+            let error = errno
+            close(fd)
+            return (-1, error)
+        }
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            let error = errno
+            close(fd)
+            return (-1, error)
+        }
+        return (fd, 0)
+    }
+
+    /// A connection blocks (macOS hands accepted sockets the listener's O_NONBLOCK) with a 10 s limit per read and
+    /// write, and never raises SIGPIPE.
+    private static func configureConnection(_ fd: Int32) {
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
+        var timeout = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        #if canImport(Darwin)
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+    }
+
+    /// Whether 127.0.0.1:`port` accepts a connection within 1.5 s. Blocks: call it off the main queue.
+    private static func canConnect(port: UInt16) -> Bool {
+        let fd = socket(AF_INET, streamSocket, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        #if canImport(Darwin)
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }
+        let address = loopback(port: port)
+        let connected = withUnsafePointer(to: address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connected == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+        var waiter = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&waiter, 1, 1500) == 1 else { return false }
+        var error: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 else { return false }
+        return error == 0
+    }
+
+    private static func loopback(port: UInt16) -> sockaddr_in {
+        var address = sockaddr_in()
+        #if canImport(Darwin)
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr = in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+        return address
     }
 
     // MARK: - HTTP
 
-    private func reply(to head: String) -> Data {
+    struct Response {
+        let status: Int
+        let data: Data
+    }
+
+    private func reply(to head: String) -> Response {
         let lines = head.components(separatedBy: "\r\n")
         let request = lines[0].split(separator: " ")
         guard request.count == 3, request[2].hasPrefix("HTTP/1.") else { return Self.plain(400) }
@@ -272,7 +413,7 @@ final class LocalServer {
         }
         var out = Self.head(status, type: type, length: body.count, extra: extra)
         if withBody { out.append(body) }
-        return out
+        return Response(status: status, data: out)
     }
 
     /// The bundled file for a request target, or nil: query and fragment ignored, percent-decoded, "/" and any
@@ -340,10 +481,10 @@ final class LocalServer {
             + "Connection: close\r\n\r\n").utf8)
     }
 
-    private static func plain(_ status: Int, extra: String = "", withBody: Bool = true) -> Data {
+    private static func plain(_ status: Int, extra: String = "", withBody: Bool = true) -> Response {
         let body = Data("\(status) \(reasons[status] ?? "")\n".utf8)
         var out = head(status, type: "text/plain; charset=utf-8", length: body.count, extra: extra)
         if withBody { out.append(body) }
-        return out
+        return Response(status: status, data: out)
     }
 }
