@@ -9,7 +9,8 @@ import XCTest
 //   BH_E2E_DIR    coordination directory shared with ci/web-peer.mjs (the file protocol is described at the top of
 //                 that script). Unset: the browser-interop parts are skipped with XCTSkip; the screenshots of the
 //                 title, solo table, lobby and join screens are still taken.
-// The tests run in name order (test1 … test5): test4 and test5 follow the browser's phase B started by test3's end.
+// The tests run in name order (test1 … test6): test4 and test5 follow the browser's phase B started by test3's end;
+// test6 needs nothing from the others (it makes the start page fail and photographs the app's Retry message).
 
 private let codePattern = "[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}"
 private let appPlayer = "iPhone"
@@ -239,6 +240,24 @@ final class BluffHarbourUITests: XCTestCase {
             let ok = alert.buttons.firstMatch
             if ok.exists { ok.tap() }
         }
+    }
+
+    @MainActor
+    func test6StartPageFails() throws {
+        // -BHFailStart (test hook): every start-page load fails, 1 s after it starts, as when nothing answers on the
+        // port. The app retries quietly after 1 s, 2 s and 4 s, then says so with a Retry button; Retry tries again.
+        let app = launch(reset: false, extraArguments: ["-BHFailStart"])
+        let retry = app.alerts.firstMatch.buttons["Retry"]
+        try require("the \"did not load\" message with Retry", 40) { retry.exists }
+        try require("the message text", 5) { shows(app, "The game did not load.") }
+        settle(1)
+        shot("11-load-failed")
+        retry.tap()
+        // The next try fails a second later and brings the message straight back.
+        guard poll(5, every: 0.1, until: { !retry.exists }) else {
+            throw UITestFailure(description: "the message stayed up after Retry")
+        }
+        try require("the message again after the retried load failed", 15) { retry.exists }
     }
 
     // MARK: - App

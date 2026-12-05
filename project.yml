@@ -17,8 +17,8 @@ settings:
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
     MARKETING_VERSION: "1.0.0"
-    # Mirrors the Android versionCode.
-    CURRENT_PROJECT_VERSION: "2"
+    # Began at the Android versionCode (2); raised for each iOS build that ships.
+    CURRENT_PROJECT_VERSION: "3"
     # Unsigned device builds (CI passes CODE_SIGNING_ALLOWED=NO, then ad-hoc signs the .app; sideloading tools
     # re-sign with the player's Apple ID). Simulator builds sign to run locally, no team needed.
     CODE_SIGN_STYLE: Manual

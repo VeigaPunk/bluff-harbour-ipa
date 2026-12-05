@@ -15,12 +15,23 @@ import Glibc
 /// taken. The port in use is remembered and tried first on the next start, because the origin (and with it
 /// localStorage: settings, record, lobby rejoin secret) includes the port.
 ///
-/// Threading: `port`, `onReady` and the listening socket's bookkeeping belong to the main queue. Accepting runs on a
-/// serial queue, each connection on a concurrent one (one request, one response, then close).
+/// Connections are kept alive and event-driven: every socket is non-blocking and watched by dispatch sources on one
+/// serial queue, so a stalled client holds a descriptor, never a thread. A body is sent from the file in 64 KiB pieces
+/// through one shared buffer, so no response is ever held in memory whole. Files carry a content-hash ETag with
+/// `Cache-Control: no-cache`: WebKit revalidates each page load and gets 304s, and a file an app update changed can
+/// never be served from its cache.
+///
+/// Threading: `port`, `onReady` and the listening socket's bookkeeping belong to the main queue. Accepting and every
+/// connection run on `queue`.
 final class LocalServer {
     static let ports: ClosedRange<UInt16> = 48211...48219
     private static let portKey = "BHServerPort"
     private static let maxHeaderBytes = 16 * 1024
+    /// Open connections at most; past it the one idle longest is closed (WebKit itself uses about six).
+    private static let maxConnections = 64
+    /// A connection with no progress for this long (no request, or a peer that stopped reading) is closed.
+    private static let idleTimeout: UInt64 = 10_000_000_000
+    private static let chunkSize = 64 * 1024
     private static let headerEnd = Data("\r\n\r\n".utf8)
     private static let contentTypes: [String: String] = [
         "html": "text/html; charset=utf-8",
@@ -46,14 +57,19 @@ final class LocalServer {
 
     private let root: URL
     private let rootPrefix: String
-    private let acceptQueue = DispatchQueue(label: "io.github.veigapunk.bluffharbour.http.accept")
-    private let connectionQueue = DispatchQueue(label: "io.github.veigapunk.bluffharbour.http.connection",
-                                                attributes: .concurrent)
+    private let queue = DispatchQueue(label: "io.github.veigapunk.bluffharbour.http")
 
     // Main queue only.
     private var listening: Listening?
     private var generation = 0
     private var probing = false
+
+    // `queue` only.
+    private var connections: [ObjectIdentifier: Connection] = [:]
+    /// ETag by file path: the files are part of the signed bundle, so a hash taken once holds for the server's life.
+    private var etags: [String: String] = [:]
+    /// Response head and file bytes go out through this one buffer, a piece at a time.
+    private let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
 
     /// One listening socket and the dispatch source accepting on it. A watched descriptor must stay open until its
     /// source is cancelled, so the cancel handler closes it and then runs `afterClose`.
@@ -62,7 +78,7 @@ final class LocalServer {
         let port: UInt16
         let source: DispatchSourceRead
         var afterClose: (() -> Void)?
-        /// Accept queue only: events in a row whose accept failed with ECONNABORTED.
+        /// `queue` only: events in a row whose accept failed with ECONNABORTED.
         var abortedInARow = 0
 
         init(fd: Int32, port: UInt16, source: DispatchSourceRead) {
@@ -75,6 +91,10 @@ final class LocalServer {
     init(root: URL) {
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
         rootPrefix = self.root.path + "/"
+    }
+
+    deinit {
+        buffer.deallocate()
     }
 
     // MARK: - Listening (main queue)
@@ -113,7 +133,7 @@ final class LocalServer {
     private func probeFinished(_ current: Listening, ok: Bool) {
         probing = false
         if ok {
-            Log.notice("http: port \(current.port) still accepts connections")
+            Log.debug("http: port \(current.port) still accepts connections")
         } else if listening === current {
             Log.notice("http: port \(current.port) no longer accepts connections; restarting the listener")
             relisten(current)
@@ -169,7 +189,7 @@ final class LocalServer {
     }
 
     private func makeListening(fd: Int32, port: UInt16) -> Listening {
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         let current = Listening(fd: fd, port: port, source: source)
         source.setEventHandler { [weak self, weak current] in
             guard let self = self, let current = current else { return }
@@ -185,21 +205,18 @@ final class LocalServer {
         return current
     }
 
-    // MARK: - Accepting (accept queue)
+    // MARK: - Accepting (queue)
 
     private func acceptPending(on current: Listening) {
         while true {
             let client = accept(current.fd, nil, nil)
             if client >= 0 {
                 current.abortedInARow = 0
-                Self.configureConnection(client)
-                connectionQueue.async { [weak self] in
-                    guard let self = self else {
-                        close(client)
-                        return
-                    }
-                    self.serve(client)
+                guard Self.configureConnection(client) else {
+                    close(client)
+                    continue
                 }
+                adopt(client)
                 continue
             }
             let error = errno
@@ -218,67 +235,242 @@ final class LocalServer {
         }
     }
 
-    // MARK: - Connections (connection queue)
+    // MARK: - Connections (queue)
 
-    /// One request, one response, then close. A request body is never read.
-    private func serve(_ fd: Int32) {
-        defer {
-            shutdown(fd, Int32(SHUT_WR))
-            close(fd)
+    /// One client socket: its request bytes, the response being sent, and the sources watching it. The sources'
+    /// handlers hold it until they are cancelled; the descriptor is closed once every source on it is.
+    private final class Connection {
+        let fd: Int32
+        var readSource: DispatchSourceRead?
+        var writeSource: DispatchSourceWrite?
+        var timer: DispatchSourceTimer?
+        var liveSources = 0
+        var finished = false
+        var readPaused = false
+        /// Received bytes not yet answered (the start of the next request).
+        var input = Data()
+        /// Uptime (ns) of the last progress, for the idle timeout and for choosing whom to close at the cap.
+        var lastActive = DispatchTime.now().uptimeNanoseconds
+        // The response being sent: its head, then `fileLeft` bytes of `file` from `fileOffset`.
+        var head = Data()
+        var headSent = 0
+        var file: Int32 = -1
+        var fileOffset: off_t = 0
+        var fileLeft = 0
+        var closeAfter = false
+        var summary = ""
+        var status = 0
+
+        init(fd: Int32) {
+            self.fd = fd
         }
-        guard let head = Self.readHead(fd) else { return }
-        let response = head.isEmpty ? Self.plain(431) : reply(to: head)
-        // "\r\n" is one Character in Swift, so split on the string, not on characters.
-        let requestLine = head.isEmpty ? "(header over \(Self.maxHeaderBytes) bytes)"
-            : String((head.components(separatedBy: "\r\n").first ?? "").prefix(300))
-        if Self.writeAll(fd, response.data) {
-            Log.notice("http: \(requestLine) -> \(response.status), \(response.data.count) bytes")
+
+        var sending: Bool { headSent < head.count || fileLeft > 0 }
+    }
+
+    private func adopt(_ fd: Int32) {
+        let connection = Connection(fd: fd)
+        connections[ObjectIdentifier(connection)] = connection
+        if connections.count > Self.maxConnections,
+           let idle = connections.values.filter({ $0 !== connection }).min(by: { $0.lastActive < $1.lastActive }) {
+            Log.debug("http: \(connections.count) connections; closing the one idle longest")
+            finish(idle)
+        }
+        let read = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        read.setEventHandler { [weak self] in
+            self?.receive(connection)
+        }
+        read.setCancelHandler { [weak self] in
+            self?.sourceCancelled(connection)
+        }
+        connection.readSource = read
+        connection.liveSources += 1
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.setEventHandler { [weak self] in
+            self?.checkIdle(connection)
+        }
+        timer.schedule(deadline: .now() + .nanoseconds(Int(Self.idleTimeout)))
+        connection.timer = timer
+        read.resume()
+        timer.resume()
+    }
+
+    private func touch(_ connection: Connection) {
+        connection.lastActive = DispatchTime.now().uptimeNanoseconds
+    }
+
+    private func checkIdle(_ connection: Connection) {
+        guard !connection.finished else { return }
+        let idle = DispatchTime.now().uptimeNanoseconds &- connection.lastActive
+        if idle >= Self.idleTimeout {
+            if connection.sending {
+                Log.notice("http: \(connection.summary) -> \(connection.status), peer stopped reading; closed")
+            }
+            finish(connection)
         } else {
-            let error = errno
-            Log.notice("http: \(requestLine) -> \(response.status), write failed: errno \(error)")
+            connection.timer?.schedule(deadline: .now() + .nanoseconds(Int(Self.idleTimeout - idle)))
         }
     }
 
-    /// The request head up to "\r\n\r\n", however the bytes are split; "" when it outgrows the cap; nil when the
-    /// peer closed, timed out or failed first.
-    private static func readHead(_ fd: Int32) -> String? {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 8192)
+    /// Reads what has arrived, then answers every complete request in it (one at a time).
+    private func receive(_ connection: Connection) {
+        guard !connection.finished else { return }
         while true {
-            let count = recv(fd, &chunk, chunk.count, 0)
+            let count = recv(connection.fd, buffer, Self.chunkSize, 0)
             if count > 0 {
-                buffer.append(contentsOf: chunk[0..<count])
-                if let end = buffer.range(of: headerEnd) {
-                    guard end.lowerBound - buffer.startIndex <= maxHeaderBytes else { return "" }
-                    return String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self)
-                }
-                if buffer.count > maxHeaderBytes { return "" }
-            } else if count < 0 && errno == EINTR {
+                connection.input.append(buffer.assumingMemoryBound(to: UInt8.self), count: count)
+                touch(connection)
+                if connection.input.count > Self.maxHeaderBytes + Self.headerEnd.count { break }
                 continue
-            } else {
-                return nil
             }
+            if count < 0 && errno == EINTR { continue }
+            if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { break }
+            // The peer closed (between requests, as keep-alive clients do) or the socket failed.
+            finish(connection)
+            return
         }
+        answerNext(connection)
     }
 
-    /// Writes all of `data`, across partial writes and interruptions.
-    private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
-        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
-            guard var next = bytes.baseAddress else { return true }
-            var left = bytes.count
-            while left > 0 {
-                let written = send(fd, next, left, sendFlags)
-                if written > 0 {
-                    next = next.advanced(by: written)
-                    left -= written
-                } else if written < 0 && errno == EINTR {
-                    continue
-                } else {
-                    return false
+    /// Starts the response to the next complete request in `input`, if there is one.
+    private func answerNext(_ connection: Connection) {
+        let input = connection.input
+        let window = input.prefix(Self.maxHeaderBytes + Self.headerEnd.count)
+        guard let end = window.range(of: Self.headerEnd) else {
+            if input.count > Self.maxHeaderBytes {
+                connection.summary = "(header over \(Self.maxHeaderBytes) bytes)"
+                refuse(connection, 431, closeAfter: true)
+                pump(connection)
+            }
+            return
+        }
+        let head = String(decoding: input[input.startIndex..<end.lowerBound], as: UTF8.self)
+        connection.input = input.count == end.upperBound - input.startIndex ? Data() : Data(input[end.upperBound...])
+        // "\r\n" is one Character in Swift, so split on the string, not on characters.
+        let lines = head.components(separatedBy: "\r\n")
+        connection.summary = String(lines[0].prefix(300))
+        respond(connection, lines)
+        pump(connection)
+    }
+
+    /// Sends what the socket takes now; arms a write source when it is full. When the response is out, waits for the
+    /// next request or closes.
+    private func pump(_ connection: Connection) {
+        guard !connection.finished else { return }
+        while connection.sending {
+            // Head and body share one piece so a small response is one segment.
+            let headPart = min(connection.head.count - connection.headSent, Self.chunkSize)
+            if headPart > 0 {
+                connection.head.withUnsafeBytes { bytes in
+                    buffer.copyMemory(from: bytes.baseAddress!.advanced(by: connection.headSent), byteCount: headPart)
                 }
             }
-            return true
+            var filePart = 0
+            if connection.fileLeft > 0 && headPart < Self.chunkSize {
+                let wanted = min(connection.fileLeft, Self.chunkSize - headPart)
+                let got = pread(connection.file, buffer.advanced(by: headPart), wanted, connection.fileOffset)
+                if got < 0 && errno == EINTR { continue }
+                guard got > 0 else {
+                    Log.notice("http: \(connection.summary) -> \(connection.status), file read failed: errno \(got < 0 ? errno : 0)")
+                    finish(connection)
+                    return
+                }
+                filePart = got
+            }
+            let written = send(connection.fd, buffer, headPart + filePart, Self.sendFlags)
+            if written > 0 {
+                touch(connection)
+                let fromHead = min(written, headPart)
+                connection.headSent += fromHead
+                connection.fileOffset += off_t(written - fromHead)
+                connection.fileLeft -= written - fromHead
+                continue
+            }
+            let error = errno
+            if written < 0 && error == EINTR { continue }
+            if written < 0 && (error == EAGAIN || error == EWOULDBLOCK) {
+                waitForRoom(connection)
+                return
+            }
+            // A media request WebKit no longer needs is dropped mid-body as a matter of course.
+            let line = "http: \(connection.summary) -> \(connection.status), write failed: errno \(error)"
+            if error == EPIPE || error == ECONNRESET { Log.debug(line) } else { Log.notice(line) }
+            finish(connection)
+            return
         }
+        responseSent(connection)
+    }
+
+    private func waitForRoom(_ connection: Connection) {
+        guard connection.writeSource == nil else { return }
+        let write = DispatchSource.makeWriteSource(fileDescriptor: connection.fd, queue: queue)
+        write.setEventHandler { [weak self] in
+            self?.pump(connection)
+        }
+        write.setCancelHandler { [weak self] in
+            self?.sourceCancelled(connection)
+        }
+        connection.writeSource = write
+        connection.liveSources += 1
+        write.resume()
+    }
+
+    private func responseSent(_ connection: Connection) {
+        let line = "http: \(connection.summary) -> \(connection.status)"
+        if connection.status >= 400 { Log.notice(line) } else { Log.debug(line) }
+        if let write = connection.writeSource {
+            connection.writeSource = nil
+            write.cancel()
+        }
+        closeFile(connection)
+        connection.head = Data()
+        connection.headSent = 0
+        if connection.closeAfter {
+            shutdown(connection.fd, Int32(SHUT_WR))
+            finish(connection)
+            return
+        }
+        if connection.readPaused {
+            connection.readPaused = false
+            connection.readSource?.resume()
+        }
+        // A request that arrived while this one was answered.
+        if !connection.input.isEmpty { answerNext(connection) }
+    }
+
+    private func closeFile(_ connection: Connection) {
+        if connection.file >= 0 {
+            close(connection.file)
+            connection.file = -1
+        }
+        connection.fileLeft = 0
+    }
+
+    /// Ends the connection: cancels its sources; the last cancel handler closes the socket.
+    private func finish(_ connection: Connection) {
+        guard !connection.finished else { return }
+        connection.finished = true
+        connections[ObjectIdentifier(connection)] = nil
+        closeFile(connection)
+        connection.timer?.cancel()
+        if let read = connection.readSource {
+            read.cancel()
+            // A suspended source must be resumed to be released; cancelled, its handler never runs again.
+            if connection.readPaused {
+                connection.readPaused = false
+                read.resume()
+            }
+        }
+        connection.writeSource?.cancel()
+    }
+
+    private func sourceCancelled(_ connection: Connection) {
+        connection.liveSources -= 1
+        guard connection.finished, connection.liveSources == 0 else { return }
+        close(connection.fd)
+        connection.readSource = nil
+        connection.writeSource = nil
+        connection.timer = nil
     }
 
     // MARK: - Sockets
@@ -304,13 +496,7 @@ final class LocalServer {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bound == 0, listen(fd, 64) == 0 else {
-            let error = errno
-            close(fd)
-            return (-1, error)
-        }
-        let flags = fcntl(fd, F_GETFL)
-        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+        guard bound == 0, listen(fd, 64) == 0, setNonBlocking(fd) else {
             let error = errno
             close(fd)
             return (-1, error)
@@ -318,18 +504,21 @@ final class LocalServer {
         return (fd, 0)
     }
 
-    /// A connection blocks (macOS hands accepted sockets the listener's O_NONBLOCK) with a 10 s limit per read and
-    /// write, and never raises SIGPIPE.
-    private static func configureConnection(_ fd: Int32) {
+    private static func setNonBlocking(_ fd: Int32) -> Bool {
         let flags = fcntl(fd, F_GETFL)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
-        var timeout = timeval(tv_sec: 10, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        #if canImport(Darwin)
+        return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0
+    }
+
+    /// An accepted socket: non-blocking (Linux does not pass on the listener's flag), no SIGPIPE, no Nagle delay
+    /// (every send is a whole response or a full piece).
+    private static func configureConnection(_ fd: Int32) -> Bool {
+        guard setNonBlocking(fd) else { return false }
         var one: Int32 = 1
+        setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        #if canImport(Darwin)
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         #endif
+        return true
     }
 
     /// Whether 127.0.0.1:`port` accepts a connection within 1.5 s. Blocks: call it off the main queue.
@@ -341,8 +530,7 @@ final class LocalServer {
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         #endif
-        let flags = fcntl(fd, F_GETFL)
-        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }
+        guard setNonBlocking(fd) else { return false }
         let address = loopback(port: port)
         let connected = withUnsafePointer(to: address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -370,55 +558,112 @@ final class LocalServer {
         return address
     }
 
-    // MARK: - HTTP
+    // MARK: - HTTP (queue)
 
-    struct Response {
-        let status: Int
-        let data: Data
-    }
-
-    private func reply(to head: String) -> Response {
-        let lines = head.components(separatedBy: "\r\n")
+    /// Sets up the response to one request head (`lines`: request line, then header lines).
+    private func respond(_ connection: Connection, _ lines: [String]) {
         let request = lines[0].split(separator: " ")
-        guard request.count == 3, request[2].hasPrefix("HTTP/1.") else { return Self.plain(400) }
+        guard request.count == 3, request[2].hasPrefix("HTTP/1.") else {
+            return refuse(connection, 400, closeAfter: true)
+        }
         let method = request[0]
-        guard method == "GET" || method == "HEAD" else { return Self.plain(405, extra: "Allow: GET, HEAD\r\n") }
+        guard method == "GET" || method == "HEAD" else {
+            return refuse(connection, 405, extra: "Allow: GET, HEAD\r\n", closeAfter: true)
+        }
         let withBody = method == "GET"
-        guard let file = resolve(String(request[1])),
-              let data = try? Data(contentsOf: file, options: .alwaysMapped)
-        else { return Self.plain(404, withBody: withBody) }
 
-        var rangeHeader: String?
+        var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
-            if line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() == "range" {
-                rangeHeader = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            headers[name] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        // A request body is never read, so its connection cannot carry another request; nor can an HTTP/1.0 one.
+        let closeAfter = request[2] == "HTTP/1.0" || headers["connection"]?.lowercased() == "close"
+            || headers["transfer-encoding"] != nil || (headers["content-length"].flatMap { Int($0) } ?? 0) != 0
+
+        guard let path = resolve(String(request[1])) else {
+            return refuse(connection, 404, withBody: withBody, closeAfter: closeAfter)
+        }
+        let file = open(path, O_RDONLY | O_CLOEXEC)
+        guard file >= 0 else {
+            return refuse(connection, 404, withBody: withBody, closeAfter: closeAfter)
+        }
+        var info = stat()
+        guard fstat(file, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              let etag = etag(path, file: file, size: Int(info.st_size))
+        else {
+            close(file)
+            return refuse(connection, 404, withBody: withBody, closeAfter: closeAfter)
+        }
+        let size = Int(info.st_size)
+        let validators = "ETag: \(etag)\r\nCache-Control: no-cache\r\n"
+
+        if let tags = headers["if-none-match"], Self.matches(tags, etag) {
+            close(file)
+            let head = "HTTP/1.1 304 Not Modified\r\n" + validators + Self.connectionHeader(closeAfter) + "\r\n"
+            return prepare(connection, status: 304, head: Data(head.utf8), closeAfter: closeAfter)
         }
 
-        let size = data.count
-        let type = Self.contentTypes[file.pathExtension.lowercased()] ?? "application/octet-stream"
+        // If-Range: the range applies only to the very file it names (we send no Last-Modified, so a date never does).
+        let rangeHeader = headers["if-range"].map { $0 == etag } ?? true ? headers["range"] : nil
+        let type = Self.contentTypes[(path as NSString).pathExtension.lowercased()] ?? "application/octet-stream"
         var status = 200
-        var extra = ""
-        var body = data
+        var extra = validators
+        var first = 0
+        var length = size
         switch Self.byteRange(rangeHeader, size: size) {
         case .whole:
             break
         case .unsatisfiable:
-            return Self.plain(416, extra: "Content-Range: bytes */\(size)\r\n", withBody: withBody)
-        case .part(let first, let last):
+            close(file)
+            return refuse(connection, 416, extra: "Content-Range: bytes */\(size)\r\n", withBody: withBody,
+                          closeAfter: closeAfter)
+        case .part(let start, let last):
             status = 206
-            extra = "Content-Range: bytes \(first)-\(last)/\(size)\r\n"
-            body = data.subdata(in: (data.startIndex + first)..<(data.startIndex + last + 1))
+            extra += "Content-Range: bytes \(start)-\(last)/\(size)\r\n"
+            first = start
+            length = last - start + 1
         }
-        var out = Self.head(status, type: type, length: body.count, extra: extra)
-        if withBody { out.append(body) }
-        return Response(status: status, data: out)
+        let head = Self.head(status, type: type, length: length, extra: extra, closeAfter: closeAfter)
+        guard withBody else {
+            close(file)
+            return prepare(connection, status: status, head: head, closeAfter: closeAfter)
+        }
+        prepare(connection, status: status, head: head, file: file, offset: first, length: length, closeAfter: closeAfter)
+    }
+
+    /// An error response: a short text body (none for HEAD) and no-store.
+    private func refuse(_ connection: Connection, _ status: Int, extra: String = "", withBody: Bool = true,
+                        closeAfter: Bool) {
+        let body = "\(status) \(Self.reasons[status] ?? "")\n"
+        var head = Self.head(status, type: "text/plain; charset=utf-8", length: body.utf8.count,
+                             extra: extra + "Cache-Control: no-store\r\n", closeAfter: closeAfter)
+        if withBody { head.append(contentsOf: Array(body.utf8)) }
+        prepare(connection, status: status, head: head, closeAfter: closeAfter)
+    }
+
+    /// Makes `head`, then `length` bytes of `file` from `offset` (when given; the response owns and closes it), the
+    /// connection's next response.
+    private func prepare(_ connection: Connection, status: Int, head: Data, file: Int32 = -1, offset: Int = 0,
+                         length: Int = 0, closeAfter: Bool) {
+        connection.status = status
+        connection.head = head
+        connection.headSent = 0
+        connection.file = file
+        connection.fileOffset = off_t(offset)
+        connection.fileLeft = length
+        connection.closeAfter = closeAfter
+        // No more requests are read until this one is answered.
+        if !connection.readPaused {
+            connection.readPaused = true
+            connection.readSource?.suspend()
+        }
     }
 
     /// The bundled file for a request target, or nil: query and fragment ignored, percent-decoded, "/" and any
     /// directory path mean its index.html, and nothing outside Web/ ("..", symlinks out) is ever served.
-    private func resolve(_ target: String) -> URL? {
+    private func resolve(_ target: String) -> String? {
         guard target.hasPrefix("/") else { return nil }
         let rawPath = String(target.prefix { $0 != "?" && $0 != "#" })
         guard let path = rawPath.removingPercentEncoding, !path.contains("\0"), !path.contains("\\") else { return nil }
@@ -427,13 +672,46 @@ final class LocalServer {
         if path.hasSuffix("/") { parts.append("index.html") }
         var url = root
         for part in parts { url.appendPathComponent(part) }
-        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard resolved.path.hasPrefix(rootPrefix) else { return nil }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory),
-              !isDirectory.boolValue
-        else { return nil }
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+        guard resolved.hasPrefix(rootPrefix) else { return nil }
         return resolved
+    }
+
+    /// A strong ETag from the file's content and size, hashed on first use and then remembered. The hash is FNV-1a
+    /// over 64-bit words (bytes for a piece's tail): each step is a bijection of the state, so a file that differs in
+    /// one place always gets a different tag.
+    private func etag(_ path: String, file: Int32, size: Int) -> String? {
+        if let known = etags[path] { return known }
+        let prime: UInt64 = 0x100_0000_01b3
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        var offset: off_t = 0
+        while Int(offset) < size {
+            let got = pread(file, buffer, min(Self.chunkSize, size - Int(offset)), offset)
+            if got < 0 && errno == EINTR { continue }
+            guard got > 0 else { return nil }
+            let bytes = UnsafeRawBufferPointer(start: buffer, count: got)
+            let words = got / 8
+            for index in 0..<words {
+                hash = (hash ^ bytes.loadUnaligned(fromByteOffset: index * 8, as: UInt64.self)) &* prime
+            }
+            for byte in bytes[(words * 8)...] {
+                hash = (hash ^ UInt64(byte)) &* prime
+            }
+            offset += off_t(got)
+        }
+        let tag = "\"" + String(hash, radix: 16) + "-" + String(size, radix: 16) + "\""
+        etags[path] = tag
+        return tag
+    }
+
+    /// Whether an If-None-Match list names `etag` (weak comparison, as RFC 9110 asks for this header) or is "*".
+    static func matches(_ list: String, _ etag: String) -> Bool {
+        list.split(separator: ",").contains { item in
+            var tag = item.trimmingCharacters(in: .whitespaces)
+            if tag == "*" { return true }
+            if tag.hasPrefix("W/") { tag.removeFirst(2) }
+            return tag == etag
+        }
     }
 
     enum ByteRange: Equatable {
@@ -466,25 +744,21 @@ final class LocalServer {
     }
 
     private static let reasons = [
-        200: "OK", 206: "Partial Content", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed",
-        416: "Range Not Satisfiable", 431: "Request Header Fields Too Large",
+        200: "OK", 206: "Partial Content", 304: "Not Modified", 400: "Bad Request", 404: "Not Found",
+        405: "Method Not Allowed", 416: "Range Not Satisfiable", 431: "Request Header Fields Too Large",
     ]
 
-    private static func head(_ status: Int, type: String, length: Int, extra: String = "") -> Data {
+    private static func connectionHeader(_ closeAfter: Bool) -> String {
+        closeAfter ? "Connection: close\r\n" : "Connection: keep-alive\r\n"
+    }
+
+    private static func head(_ status: Int, type: String, length: Int, extra: String = "", closeAfter: Bool) -> Data {
         Data(("HTTP/1.1 \(status) \(reasons[status] ?? "")\r\n"
             + "Content-Type: \(type)\r\n"
             + "Content-Length: \(length)\r\n"
             + extra
             + "Accept-Ranges: bytes\r\n"
-            + "Cache-Control: no-cache\r\n"
             + "X-Content-Type-Options: nosniff\r\n"
-            + "Connection: close\r\n\r\n").utf8)
-    }
-
-    private static func plain(_ status: Int, extra: String = "", withBody: Bool = true) -> Response {
-        let body = Data("\(status) \(reasons[status] ?? "")\n".utf8)
-        var out = head(status, type: "text/plain; charset=utf-8", length: body.count, extra: extra)
-        if withBody { out.append(body) }
-        return Response(status: status, data: out)
+            + connectionHeader(closeAfter) + "\r\n").utf8)
     }
 }

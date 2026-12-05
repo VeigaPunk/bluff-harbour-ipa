@@ -13,9 +13,8 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private static let oak = UIColor(red: 0x1A / 255.0, green: 0x12 / 255.0, blue: 0x10 / 255.0, alpha: 1)
     /// The page's own letterbox colour, so the safe-area bands around the web view blend in.
     private static let letterbox = UIColor(red: 0x0B / 255.0, green: 0x08 / 255.0, blue: 0x07 / 255.0, alpha: 1)
-    /// Android oak_panel: the circle behind the die on the splash (windowSplashScreenIconBackgroundColor).
-    private static let oakPanel = UIColor(red: 0x2A / 255.0, green: 0x1A / 255.0, blue: 0x12 / 255.0, alpha: 1)
-    /// Diameter of the splash circle; the die fills it in the proportions of Android's adaptive-icon mask.
+    /// The splash badge: SplashDie (the die in Android's oak_panel circle, tools/make-icon.sh) at its natural size, so
+    /// it sits exactly where the launch screen (UILaunchScreen UIImageName) showed it from the first frame.
     private static let splashSize: CGFloat = 120
 
     private let server = LocalServer(root: Bundle.main.bundleURL.appendingPathComponent("Web", isDirectory: true))
@@ -24,17 +23,23 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     /// The port of the page currently loaded (or loading), nil before the first load or after a failed one.
     private var loadedPort: UInt16?
+    /// Whether the page on `loadedPort` has finished loading (it can answer the page probes).
+    private var pageReady = false
     /// The room code the next page load opens with (an invite that arrived before the page could load).
     private var pendingRoom: String?
     private var resetPending = false
-    /// Start-page loads that failed in a row; sets the retry back-off, cleared when a page commits.
+    /// Start-page loads that failed in a row; sets the retry back-off, cleared when a page finishes loading.
     private var loadFailures = 0
+    /// The "did not load" message while it is up (or queued).
+    private var loadFailedAlert: UIAlertController?
     private var diagnosticsScheduled = false
     /// Android 12+ splash (the die in an oak circle on dark oak): covers the web view until the start page has painted.
     private var splash: UIView?
     private var queuedAlerts: [UIAlertController] = []
 
-    private var roomTimer: Timer?
+    /// Bumped whenever the room watch stops or starts, so a step of an earlier watch ends it.
+    private var roomWatch = 0
+    private var roomWatchRunning = false
     /// The page's last room answer, "host CODE" / "guest CODE", or "" outside a room.
     private var room = ""
     private var inBackground = false
@@ -103,9 +108,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         server.start()
 
-        // Android polls on a Handler every 2 s; a target/selector timer keeps this free of closure isolation rules.
-        roomTimer = Timer.scheduledTimer(timeInterval: 2, target: self, selector: #selector(probeRoom),
-                                         userInfo: nil, repeats: true)
+        updateRoomWatch()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -124,7 +127,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
             overlap = max(0, view.bounds.maxY - frame.minY)
         }
         let inset = overlap < Self.minKeyboardHeight ? 0 : max(0, overlap - view.safeAreaInsets.bottom)
-        Log.notice("keyboard: \(note.name.rawValue) overlap \(Int(overlap)) -> inset \(Int(inset))")
+        Log.debug("keyboard: \(note.name.rawValue) overlap \(Int(overlap)) -> inset \(Int(inset))")
         guard keyboardConstraint.constant != -inset else { return }
         keyboardConstraint.constant = -inset
         let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
@@ -139,10 +142,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         cover.accessibilityLabel = "Bluff Harbour"
         cover.accessibilityIdentifier = "splash"
         let badge = UIImageView(image: UIImage(named: "SplashDie"))
-        badge.backgroundColor = Self.oakPanel
         badge.contentMode = .scaleAspectFit
-        badge.layer.cornerRadius = Self.splashSize / 2
-        badge.clipsToBounds = true
         for v in [cover, badge] { v.translatesAutoresizingMaskIntoConstraints = false }
         cover.addSubview(badge)
         view.addSubview(cover)
@@ -243,6 +243,17 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         pendingRoom = nil
         loadedPort = server.port
+        pageReady = false
+        if launchArguments.contains("-BHFailStart") {
+            // UI-test hook: every start-page load fails as when nothing answers on the port.
+            Log.notice("web: load \(url.absoluteString) (failing it: -BHFailStart)")
+            let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost,
+                                userInfo: [NSURLErrorFailingURLErrorKey: url])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.startPageFailed(error, page: url)
+            }
+            return
+        }
         Log.notice("web: load \(url.absoluteString)")
         webView.load(URLRequest(url: url))
     }
@@ -257,12 +268,14 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     func willEnterForeground() {
         inBackground = false
         endBackgroundTask()
+        updateRoomWatch()
         server.ensureRunning()
     }
 
     func didEnterBackground() {
         inBackground = true
         if !room.isEmpty { beginBackgroundTask() }
+        updateRoomWatch()
     }
 
     // MARK: - Invites
@@ -291,8 +304,12 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
                     return
                 case "idle"?:
                     self.load(room: code)
-                default:
+                case "busy"?:
                     self.confirmSwitch(to: code)
+                default:
+                    // No answer. A page still loading holds no live table yet: open the room. A loaded page that
+                    // cannot answer might hold one: ask.
+                    if self.pageReady { self.confirmSwitch(to: code) } else { self.load(room: code) }
                 }
             }
         }
@@ -327,7 +344,26 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     // MARK: - Room watch (Android ROOM_PROBE + RoomService)
 
-    @objc private func probeRoom() {
+    /// Android asks the page every 2 s while the activity lives. Here the watch runs while the app is in front, and in
+    /// the background only while a room is live (so the background task ends with the room). It holds the
+    /// controller weakly and stops by itself when the controller goes.
+    private func updateRoomWatch() {
+        let wanted = !inBackground || !room.isEmpty
+        guard wanted != roomWatchRunning else { return }
+        roomWatchRunning = wanted
+        roomWatch += 1
+        if wanted { scheduleRoomProbe(roomWatch) }
+    }
+
+    private func scheduleRoomProbe(_ watch: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self, self.roomWatch == watch else { return }
+            self.probeRoom()
+            self.scheduleRoomProbe(watch)
+        }
+    }
+
+    private func probeRoom() {
         guard loadedPort != nil else { return }
         webView.evaluateJavaScript(Self.roomProbe) { [weak self] result, _ in
             self?.roomChanged(Self.validRoom(result as? String ?? ""))
@@ -351,6 +387,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         } else if inBackground {
             beginBackgroundTask()
         }
+        updateRoomWatch()
     }
 
     /// iOS has no foreground-service equivalent of Android's RoomService: a background task only buys the short grace
@@ -398,16 +435,16 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else {
-            Log.notice("web: policy (no url) -> cancel")
+            Log.debug("web: policy (no url) -> cancel")
             decisionHandler(.cancel)
             return
         }
         if isAppURL(url) || url.absoluteString == "about:blank" {
-            Log.notice("web: policy \(url.absoluteString) -> allow")
+            Log.debug("web: policy \(url.absoluteString) -> allow")
             decisionHandler(.allow)
             return
         }
-        Log.notice("web: policy \(url.absoluteString) -> cancel (type \(navigationAction.navigationType.rawValue))")
+        Log.debug("web: policy \(url.absoluteString) -> cancel (type \(navigationAction.navigationType.rawValue))")
         decisionHandler(.cancel)
         if navigationAction.navigationType == .linkActivated, navigationAction.targetFrame?.isMainFrame ?? true {
             openExternally(url)
@@ -415,16 +452,23 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        Log.notice("web: provisional navigation started \(webView.url?.absoluteString ?? "-")")
+        Log.debug("web: provisional navigation started \(webView.url?.absoluteString ?? "-")")
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        Log.notice("web: committed \(webView.url?.absoluteString ?? "-")")
-        loadFailures = 0
+        Log.debug("web: committed \(webView.url?.absoluteString ?? "-")")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Log.notice("web: finished \(webView.url?.absoluteString ?? "-")")
+        pageReady = true
+        loadFailures = 0
+        if let alert = loadFailedAlert {
+            // The page loaded after all (the server came back): the message is moot.
+            loadFailedAlert = nil
+            queuedAlerts.removeAll { $0 === alert }
+            alert.presentingViewController?.dismiss(animated: true)
+        }
         webView.scrollView.pinchGestureRecognizer?.isEnabled = false
         dismissSplash()
         if launchArguments.contains("-BHDiagnostics"), !diagnosticsScheduled {
@@ -435,21 +479,30 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
+    /// The start page failed after it had started arriving (for example the connection dropped mid-document).
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         Log.notice("web: navigation failed \(Self.describe(error))")
+        startPageFailed(error, page: (error as NSError).userInfo[NSURLErrorFailingURLErrorKey] as? URL ?? webView.url)
     }
 
-    /// The start page did not load (for example the server was torn down while the app was suspended): restart the
-    /// server if needed and load again, waiting 1 s, 2 s, 4 s, 8 s, then 10 s between tries.
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         Log.notice("web: provisional navigation failed \(Self.describe(error))")
+        startPageFailed(error, page: (error as NSError).userInfo[NSURLErrorFailingURLErrorKey] as? URL)
+    }
+
+    /// Start-page failures borne quietly, retrying after 1 s, 2 s and 4 s, before the player is told.
+    private static let quietRetries = 3
+
+    /// The start page did not load (for example the server was torn down while the app was suspended): restart the
+    /// server if needed and load again, a few times quietly, then with a message and a Retry button.
+    private func startPageFailed(_ error: Error, page: URL?) {
         let nsError = error as NSError
-        let failed = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
         // Only our own page is retried: a cancelled navigation or a link elsewhere must not reload the game.
         guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled),
-              let page = failed, page.scheme == "http", page.host == "127.0.0.1", loadedPort != nil
+              let page = page, page.scheme == "http", page.host == "127.0.0.1", loadedPort != nil
         else { return }
         loadedPort = nil
+        pageReady = false
         // Keep an invite the failed load carried.
         if pendingRoom == nil,
            let room = URLComponents(url: page, resolvingAgainstBaseURL: false)?.queryItems?
@@ -458,12 +511,26 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
             pendingRoom = code
         }
         loadFailures += 1
-        let delay = Double(min(10, 1 << min(loadFailures - 1, 4)))
-        Log.notice("web: start page failed \(loadFailures) time(s); retrying in \(Int(delay)) s")
         server.ensureRunning()
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.loadIfReady()
+        guard loadFailures > Self.quietRetries else {
+            let delay = Double(1 << (loadFailures - 1))
+            Log.notice("web: start page failed \(loadFailures) time(s); retrying in \(Int(delay)) s")
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.loadIfReady()
+            }
+            return
         }
+        Log.notice("web: start page failed \(loadFailures) times; offering Retry")
+        guard loadFailedAlert == nil else { return }
+        let alert = UIAlertController(title: nil, message: "The game did not load.", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Retry", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.loadFailedAlert = nil
+            Log.notice("web: start page retried by the player")
+            self.loadIfReady()
+        })
+        loadFailedAlert = alert
+        show(alert)
     }
 
     private static func describe(_ error: Error) -> String {
@@ -476,8 +543,10 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         Log.notice("web: web content process terminated; reloading")
         loadedPort = nil
+        pageReady = false
         room = ""
         endBackgroundTask()
+        updateRoomWatch()
         loadIfReady()
     }
 

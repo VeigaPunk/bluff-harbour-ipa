@@ -71,6 +71,16 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: bash tools/check-web.sh
 
+      # The app's loopback server (App/Sources/LocalServer.swift) built for Linux with the image's Swift and driven
+      # over real sockets: files, ranges, ETags, keep-alive, the refusals, stalled clients, timeouts, leaks.
+      - name: Loopback server checks (tools/check-server.sh)
+        timeout-minutes: 5
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          swiftc --version
+          bash tools/check-server.sh
+
       - name: check-ipa.py self-test
         timeout-minutes: 2
         run: python3 tools/check-ipa.py --self-test

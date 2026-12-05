@@ -7,7 +7,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         // Decision: .ambient. The game's music and effects respect the silent switch and mix with whatever the player
         // is already listening to, as casual game audio should; it never takes over or ducks other audio.
-        try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.ambient)
+        } catch {
+            // WebKit then plays with its default session; the page still runs, but say why it may not mix.
+            Log.notice("audio: setCategory(.ambient) failed: \(error)")
+        }
         excludeWebStorageFromBackup()
         return true
     }

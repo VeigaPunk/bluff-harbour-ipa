@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# Renders the iOS app icon from the Android adaptive icon, so both apps show the same die on oak.
+# Renders the iOS app icon and the launch splash's die from the Android adaptive icon, so both apps show the same die
+# on oak.
 #
 # Usage: tools/make-icon.sh [SOURCE_REPO]
 #   SOURCE_REPO  a checkout of VeigaPunk/bluff-harbour (default: ../bluff-harbour next to this checkout)
 #
 # Reads android/app/src/main/res/drawable/ic_launcher_background.xml and ic_launcher_foreground.xml (108x108 vector
-# drawables), translates their paths into one SVG cropped to the adaptive icon's visible area (viewBox 18 18 72 72),
-# and renders App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png: 1024x1024, opaque RGB (iOS rejects an
-# app icon with an alpha channel). Needs python3, rsvg-convert (librsvg) and magick (ImageMagick 7).
+# drawables), translates their paths into SVG cropped to the adaptive icon's visible area (viewBox 18 18 72 72), and
+# renders into App/Resources/Assets.xcassets:
+#   AppIcon.appiconset/AppIcon.png       1024x1024, opaque RGB (iOS rejects an app icon with an alpha channel)
+#   SplashDie.imageset/SplashDie@2x/@3x  240/360 px: Android 12's splash icon, the foreground in an oak_panel circle
+#                                        (windowSplashScreenIconBackgroundColor), transparent outside it; 120 pt
+# Needs python3, rsvg-convert (librsvg) and magick (ImageMagick 7).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 src=${1:-$here/../bluff-harbour}
 drawables=$src/android/app/src/main/res/drawable
-out=$here/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+assets=$here/App/Resources/Assets.xcassets
+out=$assets/AppIcon.appiconset/AppIcon.png
 for f in ic_launcher_background.xml ic_launcher_foreground.xml; do
   [ -f "$drawables/$f" ] || { echo "missing $drawables/$f" >&2; exit 1; }
 done
@@ -21,7 +26,7 @@ done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-python3 - "$drawables/ic_launcher_background.xml" "$drawables/ic_launcher_foreground.xml" >"$work/icon.svg" <<'PY'
+python3 - "$drawables/ic_launcher_background.xml" "$drawables/ic_launcher_foreground.xml" "$work" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
@@ -78,10 +83,14 @@ def layer(file):
     return out
 
 
-print('<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="18 18 72 72">')
-for f in sys.argv[1:]:
-    print('\n'.join(layer(f)))
-print('</svg>')
+background, foreground, work = sys.argv[1:4]
+head = '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="18 18 72 72">'
+with open(f'{work}/icon.svg', 'w') as svg:
+    print(head, *layer(background), *layer(foreground), '</svg>', sep='\n', file=svg)
+with open(f'{work}/splash.svg', 'w') as svg:
+    print(head, '  <clipPath id="badge"><circle cx="54" cy="54" r="36"/></clipPath>',
+          '  <circle cx="54" cy="54" r="36" fill="#2A1A12"/>', '  <g clip-path="url(#badge)">', *layer(foreground),
+          '  </g>', '</svg>', sep='\n', file=svg)
 PY
 
 rsvg-convert --width 1024 --height 1024 --format png --output "$work/icon-rgba.png" "$work/icon.svg"
@@ -89,3 +98,8 @@ mkdir -p "$(dirname "$out")"
 # Flatten onto the oak plank colour and drop the alpha channel: PNG colour type 2 (truecolour, no alpha).
 magick "$work/icon-rgba.png" -background '#2A1A12' -alpha remove -alpha off -define png:color-type=2 "$out"
 magick identify -format '%f %wx%h %[channels]\n' "$out"
+for scale in 2 3; do
+  png=$assets/SplashDie.imageset/SplashDie@${scale}x.png
+  rsvg-convert --width $((120 * scale)) --height $((120 * scale)) --format png --output "$png" "$work/splash.svg"
+  magick identify -format '%f %wx%h %[channels]\n' "$png"
+done

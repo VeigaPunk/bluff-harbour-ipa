@@ -65,6 +65,8 @@
 	<dict>
 		<key>UIColorName</key>
 		<string>LaunchBackground</string>
+		<key>UIImageName</key>
+		<string>SplashDie</string>
 	</dict>
 	<key>UIRequiresFullScreen</key>
 	<true/>
