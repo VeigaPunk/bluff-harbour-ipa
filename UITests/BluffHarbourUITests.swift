@@ -77,7 +77,7 @@ final class BluffHarbourUITests: XCTestCase {
         print("app room \(code)")
         let name = field(app, placeholder: "Your name")
         try require("the lobby name field", 20) { name.exists }
-        enter(appPlayer, into: name, app: app, submit: true)
+        enter(appPlayer, into: name, app: app, submit: true, typingShot: "04a-lobby-name-keyboard")
         dismissKeyboard(app, tapping: "Your lobby")
         settle(1)
         shot("04-lobby-created")
@@ -141,7 +141,7 @@ final class BluffHarbourUITests: XCTestCase {
         print("browser room \(code)")
         // Enter in the code field joins at once when the name field is filled (the name is saved by test3),
         // otherwise it moves the focus to the name field.
-        enter(code, into: codeField, app: app, submit: true)
+        enter(code, into: codeField, app: app, submit: true, typingShot: "07a-join-code-keyboard")
         settle(2)
         let name = field(app, placeholder: "Your name")
         let join = button(app, "Join")
@@ -299,8 +299,9 @@ final class BluffHarbourUITests: XCTestCase {
     // MARK: - Typing
 
     /// Replaces a web text field's text by touch and the keyboard; `submit` ends with Return (the page's Enter).
+    /// `typingShot` names a screenshot taken with the text typed and the field still focused (keyboard-safe layout).
     @MainActor
-    private func enter(_ text: String, into field: XCUIElement, app: XCUIApplication, submit: Bool) {
+    private func enter(_ text: String, into field: XCUIElement, app: XCUIApplication, submit: Bool, typingShot: String? = nil) {
         let existing = fieldText(field)
         // Tap near the right edge so the caret lands after any existing text.
         field.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
@@ -309,7 +310,13 @@ final class BluffHarbourUITests: XCTestCase {
             _ = poll(5, until: { app.keyboards.count > 0 })
         }
         let deletes = String(repeating: XCUIKeyboardKey.delete.rawValue, count: existing.count)
-        app.typeText(deletes + text + (submit ? "\n" : ""))
+        app.typeText(deletes + text)
+        if let typingShot = typingShot {
+            settle(1)
+            print("keyboards on screen while typing: \(app.keyboards.count)")
+            shot(typingShot)
+        }
+        if submit { app.typeText("\n") }
     }
 
     /// Closes the software keyboard: the form bar's Done, else a tap on the screen's heading (blurs the field). The

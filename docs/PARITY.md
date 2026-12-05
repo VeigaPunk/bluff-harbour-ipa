@@ -25,7 +25,7 @@ Status: **ported** (same behaviour), **adapted** (same intent, iOS mechanism; ho
 | 2 | Table setup (seat count, Ones are wild, Exact call) and How to Play | ported | Same web code. |
 | 3 | Record, settings and player name kept across restarts | ported | Persistent `WKWebsiteDataStore.default()` on a fixed origin. |
 | 4 | Sound effects, procedural shanty, sound toggle | ported | Web Audio in WKWebView; media plays without a gesture stall (`mediaTypesRequiringUserActionForPlayback = []`, Android `setMediaPlaybackRequiresUserGesture(false)`). |
-| 5 | Music player with the two bundled `.ogg` tracks | see note | Same code; WebKit's Ogg Vorbis support decides whether those tracks play (the game hides tracks it cannot play and falls back to its bundled shanty loop). Result recorded under Evidence. |
+| 5 | Music player with the two bundled `.ogg` tracks | adapted | Same code and files. WebKit plays Ogg Vorbis on current iOS (the iOS 26.5 simulator reports `canPlayType('audio/ogg; codecs="vorbis"')` = `probably` and the player lists the tracks). Older WebKit without Ogg support hides those tracks and the game plays its bundled shanty loop (`.mp3`) instead, as its own fallback does on any browser; which iOS version first plays Ogg was not measured here. |
 | 6 | Silent switch / audio focus | adapted | Audio session category `ambient`: game sound obeys the Ring/Silent switch and mixes with the player's own music, the usual choice for an iOS game. Android has no silent switch. |
 | 7 | Create lobby, room code, invite link on the public site, Copy | ported | Invite links are `https://veigapunk.github.io/bluff-harbour-online/?room=CODE`, the same links web and Android hand out. |
 | 8 | Share invite (Android share sheet, "Join my Bluff Harbour table: …") | adapted | iOS share sheet (`UIActivityViewController`), same text; popover on iPad. |
@@ -40,7 +40,7 @@ Status: **ported** (same behaviour), **adapted** (same intent, iOS mechanism; ho
 | 17 | Full screen, system bars hidden, drawn into the display cutout | adapted | Status bar hidden, home indicator auto-hides, edge gestures deferred; the web view keeps inside the safe area so the notch and home indicator never cover the stage; the bands use the page's own letterbox colour. |
 | 18 | Screen kept on | ported | `isIdleTimerDisabled` while the app is active. |
 | 19 | Landscape only (`sensorLandscape`), rotation without reload | ported | Landscape left/right on iPhone and iPad (`UIRequiresFullScreen`). |
-| 20 | Keyboard-safe name and code fields | ported | The web view ends at the keyboard (`keyboardLayoutGuide`), as Android pads the root by the keyboard height. |
+| 20 | Keyboard-safe name and code fields | ported | The web view ends at the keyboard (`keyboardLayoutGuide`), as Android pads the root by the keyboard height; the page's own layout keeps the focused field in view. With a hardware keyboard attached (and in the simulator) iOS reserves a strip of about 67 pt at the bottom while a text field has focus, so the stage is drawn slightly smaller until the field loses focus. |
 | 21 | Fixed text size (`setTextZoom(100)`), no zoom, no overscroll, no text-selection callouts | ported | `-webkit-text-size-adjust: 100%` injected; zoom and bounce off; link previews off; the page already disables selection and callouts. |
 | 22 | Links out of the game open in the browser; scripted navigation elsewhere is dropped | ported | Same rule in `WKNavigationDelegate`: only user-tapped http/https/mailto links leave the app. |
 | 23 | Missing bundled file is a 404, never a network request | ported | The loopback server answers 404. |
@@ -52,7 +52,7 @@ Status: **ported** (same behaviour), **adapted** (same intent, iOS mechanism; ho
 | 29 | Updates install over the old copy (same signing key) | adapted | Sideloading re-signs with the player's Apple ID; a new IPA installs over the old one through the same sideloading tool. With a free Apple ID the app must be refreshed every 7 days (AltStore/SideStore do it automatically). |
 | 30 | `BluffHarbourHost.version()` | ported | Returns "1.0.0". |
 
-Counts: ported 20, adapted 10, deferred 0 (feature 5 is ported code whose result depends on WebKit's codec support; see Evidence).
+Counts: ported 19, adapted 11, deferred 0.
 
 ## Deferred
 
@@ -60,4 +60,12 @@ Nothing user-visible is stubbed. Known limits of this prototype, all from iOS pl
 
 ## Evidence
 
-Filled from the CI run on the final commit (see the README for the run and artifact names).
+The `ios` workflow (`.github/workflows/ios.yml`) runs these on every push; the figures below are from run [47564720663](https://github.com/VeigaPunk/bluff-harbour-ipa/actions/runs/47564720663) (commit `5bbe8f5`, runner `macos-26`, Xcode 26.6, simulator iPhone 17 on iOS 26.5).
+
+- **Web copy**: every file in `Web/` and `upstream-checks/` has the blob id recorded in `web-source.txt`; `harness.mjs` PASS, `room.mjs` 145 passed.
+- **IPA** (`tools/check-ipa.py`, also run locally on the downloaded file): one `Payload/BluffHarbour.app`, bundle id `io.github.veigapunk.bluffharbour`, version 1.0.0 (2), MinimumOSVersion 16.0, iPhone + iPad, landscape only, launch screen, icons, `bluffharbour` URL scheme, ATS limited to local networking, no background modes, arm64 Mach-O built for iOS (not the simulator), ad-hoc signature with no entitlements, no provisioning profile, no extensions, `Web/` identical to `web-source.txt`.
+- **In-app diagnostics** (the app's `-BHDiagnostics` probe, evaluated in the page on the simulator): origin `http://127.0.0.1:48211`, `isSecureContext` true, ES module graph loaded (`window.__omGame` present), `RTCPeerConnection` is a function and `createDataChannel` + `createOffer` succeed, the lobby entry is visible (`lobbySupported()` true), `BluffHarbourHost.publicUrl()` is the public site, `localStorage` works, Web Audio present, `canPlayType` Ogg Vorbis `probably` / MP3 `maybe`, and the client's own seven self-tests all pass.
+- **Screens** (XCUITest, driven by touch and keyboard like a player): title; a solo table mid-round and after a raise; the app's lobby with its room code and public invite link; the iOS share sheet carrying "Join my Bluff Harbour table: https://veigapunk.github.io/bluff-harbour-online/?room=…"; the join-by-code screen; the bad-invite alert.
+- **Interop with the released web build** (headless Chrome on the public site through the real PeerJS signalling server, `ci/web-peer.mjs`, 8 of 8 steps): the app hosted a lobby and the browser joined through the invite link and was listed in the app's lobby; the app closed the lobby and the browser was told the host left; the browser hosted and the app joined by typing the code; the app left and the browser dropped it; the app came back through `bluffharbour://join?room=CODE` with its saved seat; no page errors in the browser.
+
+Not checked, because this build host has no Mac and no iPhone: installing the IPA on a device through a sideloading tool; audio as heard, the Ring/Silent switch and whether WebKit keeps the `ambient` category for `<audio>` music; real background behaviour (the ~30 s grace and what iOS does to the loopback socket after a long suspension; the app re-listens on return); mobile networks and restrictive NATs; iOS 16–18 (the simulator ran iOS 26.5 only; the code uses no API newer than iOS 16.0 outside an availability check); iPad; an Android app player and the iOS app at one table (the web player stands in for it: the Android app runs the same web build); the software keyboard on a phone.
