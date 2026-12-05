@@ -1,0 +1,32 @@
+{
+  "name": "Bluff Harbour (VeigaPunk)",
+  "subtitle": "Liar's dice at a dockside tavern table.",
+  "website": "https://github.com/VeigaPunk/bluff-harbour-ipa",
+  "apps": [
+    {
+      "name": "Bluff Harbour",
+      "bundleIdentifier": "io.github.veigapunk.bluffharbour",
+      "developerName": "VeigaPunk",
+      "subtitle": "Liar's dice at a dockside tavern table.",
+      "localizedDescription": "Play liar's dice alone against computer players, or open a lobby and share the room code with friends on the website, Android or iOS. Prototype iOS port of Bluff Harbour 1.0.0.",
+      "iconURL": "https://raw.githubusercontent.com/VeigaPunk/bluff-harbour-ipa/main/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "category": "games",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "2",
+          "date": "2026-12-05",
+          "localizedDescription": "First sideloadable prototype.",
+          "downloadURL": "https://github.com/VeigaPunk/bluff-harbour-ipa/releases/download/v0.1.0-proto/bluff-harbour.ipa",
+          "size": 1665078,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ],
+  "news": []
+}

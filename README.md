@@ -8,7 +8,7 @@ What is ported, what is adapted to iOS and why: [`docs/PARITY.md`](docs/PARITY.m
 
 > [!IMPORTANT]
 > **[Download bluff-harbour.ipa](https://github.com/VeigaPunk/bluff-harbour-ipa/releases/latest/download/bluff-harbour.ipa)**.
-> Always the latest release; iOS 16.0 or later. This repository is private, so open the link in a browser signed in to a GitHub account that has access. [Release notes and checksums](https://github.com/VeigaPunk/bluff-harbour-ipa/releases).
+> Always the latest release; iOS 16.0 or later. [Release notes and checksums](https://github.com/VeigaPunk/bluff-harbour-ipa/releases).
 
 Then load the file with any sideloading tool that takes an `.ipa` (IPA Pal, AltStore Classic, SideStore, Sideloadly):
 
@@ -17,6 +17,8 @@ Then load the file with any sideloading tool that takes an `.ipa` (IPA Pal, AltS
    - **AltStore Classic / SideStore**: open the app on the phone → My Apps → **+** → pick `bluff-harbour.ipa`.
    - **Sideloadly** (Windows/macOS): connect the phone, drag the IPA in, enter the Apple ID, Start.
 3. If iOS will not open the app: Settings → General → VPN & Device Management → trust the developer profile, and turn on Settings → Privacy & Security → Developer Mode if asked.
+
+AltStore Classic and SideStore can also install it from a source, without handling the file: Sources → **+** → paste `https://raw.githubusercontent.com/VeigaPunk/bluff-harbour-ipa/main/altstore-source.json`.
 
 The IPA is ad-hoc signed and carries no entitlements, so the tool can sign it with any account; a free Apple ID is enough. With a free Apple ID the signature lasts 7 days; AltStore/SideStore refresh it, with Sideloadly reinstall over the old copy (saved settings and record are kept). The tool may change the bundle identifier (it appends your team id); the app does not depend on it.
 
