@@ -14,6 +14,15 @@
       "versions": [
         {
           "version": "1.0.0",
+          "buildVersion": "3",
+          "date": "2026-12-05",
+          "localizedDescription": "Polish pass and backend wiring fixes.",
+          "downloadURL": "https://github.com/VeigaPunk/bluff-harbour-ipa/releases/download/v0.1.1-proto/bluff-harbour.ipa",
+          "size": 1714386,
+          "minOSVersion": "16.0"
+        },
+        {
+          "version": "1.0.0",
           "buildVersion": "2",
           "date": "2026-12-05",
           "localizedDescription": "First sideloadable prototype.",
