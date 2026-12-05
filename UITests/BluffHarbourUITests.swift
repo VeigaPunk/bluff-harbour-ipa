@@ -32,11 +32,25 @@ final class BluffHarbourUITests: XCTestCase {
 
     @MainActor
     func test1Title() throws {
-        // First-run state. (The -BHDiagnostics probe runs in CI's smoke launch before this suite.)
-        let app = launch(reset: true)
+        // First-run state. (The -BHDiagnostics probe runs in CI's smoke launch before this suite.) -BHHoldSplash keeps
+        // the launch splash 4 s past the first paint so it can be photographed.
+        let app = launch(reset: true, extraArguments: ["-BHHoldSplash"])
+        let splash = app.descendants(matching: .any)["splash"]
+        if poll(10, until: { splash.exists }) {
+            shot("00-splash")
+        } else {
+            print("note: the launch splash was already gone; no 00-splash.png")
+        }
         try waitForButton(app, "Play", timeout: 60)
+        try require("the launch splash to fade out", 15) { !splash.exists }
         settle(1.5)
         shot("01-title")
+        // The other landscape (Dynamic Island on the right). The PNG is the portrait framebuffer turned for
+        // landscapeLeft, so this one ends up upside down.
+        XCUIDevice.shared.orientation = .landscapeRight
+        settle(2)
+        shot("01b-title-landscape-right")
+        XCUIDevice.shared.orientation = .landscapeLeft
     }
 
     @MainActor
@@ -230,10 +244,10 @@ final class BluffHarbourUITests: XCTestCase {
     // MARK: - App
 
     @MainActor
-    private func launch(reset: Bool) -> XCUIApplication {
+    private func launch(reset: Bool, extraArguments: [String] = []) -> XCUIApplication {
         XCUIDevice.shared.orientation = .landscapeLeft
         let app = XCUIApplication()
-        app.launchArguments = reset ? ["-BHResetData"] : []
+        app.launchArguments = (reset ? ["-BHResetData"] : []) + extraArguments
         _ = addUIInterruptionMonitor(withDescription: "system permission alert") { alert in
             for label in ["Allow", "Allow While Using App"] {
                 let b = alert.buttons[label]

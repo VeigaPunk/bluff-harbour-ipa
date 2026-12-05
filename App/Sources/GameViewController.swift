@@ -1,3 +1,4 @@
+import LinkPresentation
 import UIKit
 import WebKit
 
@@ -12,6 +13,10 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private static let oak = UIColor(red: 0x1A / 255.0, green: 0x12 / 255.0, blue: 0x10 / 255.0, alpha: 1)
     /// The page's own letterbox colour, so the safe-area bands around the web view blend in.
     private static let letterbox = UIColor(red: 0x0B / 255.0, green: 0x08 / 255.0, blue: 0x07 / 255.0, alpha: 1)
+    /// Android oak_panel: the circle behind the die on the splash (windowSplashScreenIconBackgroundColor).
+    private static let oakPanel = UIColor(red: 0x2A / 255.0, green: 0x1A / 255.0, blue: 0x12 / 255.0, alpha: 1)
+    /// Diameter of the splash circle; the die fills it in the proportions of Android's adaptive-icon mask.
+    private static let splashSize: CGFloat = 120
 
     private let server = LocalServer(root: Bundle.main.bundleURL.appendingPathComponent("Web", isDirectory: true))
     private let launchArguments = ProcessInfo.processInfo.arguments
@@ -25,6 +30,8 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     /// Start-page loads that failed in a row; sets the retry back-off, cleared when a page commits.
     private var loadFailures = 0
     private var diagnosticsScheduled = false
+    /// Android 12+ splash (the die in an oak circle on dark oak): covers the web view until the start page has painted.
+    private var splash: UIView?
     private var queuedAlerts: [UIAlertController] = []
 
     private var roomTimer: Timer?
@@ -76,6 +83,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: name, object: nil)
         }
+        installSplash()
 
         if launchArguments.contains("-BHResetData") {
             // Test hook: first-run state (no settings, record or rejoin secret) before the first page load.
@@ -121,6 +129,47 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
         keyboardConstraint.constant = -inset
         let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
         UIView.animate(withDuration: duration) { self.view.layoutIfNeeded() }
+    }
+
+    private func installSplash() {
+        let cover = UIView()
+        cover.backgroundColor = Self.oak
+        cover.isUserInteractionEnabled = false
+        cover.isAccessibilityElement = true
+        cover.accessibilityLabel = "Bluff Harbour"
+        cover.accessibilityIdentifier = "splash"
+        let badge = UIImageView(image: UIImage(named: "SplashDie"))
+        badge.backgroundColor = Self.oakPanel
+        badge.contentMode = .scaleAspectFit
+        badge.layer.cornerRadius = Self.splashSize / 2
+        badge.clipsToBounds = true
+        for v in [cover, badge] { v.translatesAutoresizingMaskIntoConstraints = false }
+        cover.addSubview(badge)
+        view.addSubview(cover)
+        NSLayoutConstraint.activate([
+            cover.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            cover.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            cover.topAnchor.constraint(equalTo: view.topAnchor),
+            cover.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            badge.widthAnchor.constraint(equalToConstant: Self.splashSize),
+            badge.heightAnchor.constraint(equalToConstant: Self.splashSize),
+            badge.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            badge.centerYAnchor.constraint(equalTo: cover.centerYAnchor),
+        ])
+        splash = cover
+    }
+
+    /// Fades the splash out once, a moment after the first page load finishes so the page's first frame is up.
+    /// `-BHHoldSplash` (UI-test hook) keeps it 4 s longer so a screenshot can catch it.
+    private func dismissSplash() {
+        guard let cover = splash else { return }
+        splash = nil
+        let delay: TimeInterval = launchArguments.contains("-BHHoldSplash") ? 4 : 0.15
+        UIView.animate(withDuration: 0.25, delay: delay, options: [.beginFromCurrentState], animations: {
+            cover.alpha = 0
+        }, completion: { _ in
+            cover.removeFromSuperview()
+        })
     }
 
     override var prefersStatusBarHidden: Bool { true }
@@ -333,7 +382,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func share(_ text: String) {
         guard presentedViewController == nil else { return }
-        let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        let sheet = UIActivityViewController(activityItems: [InviteShareItem(text)], applicationActivities: nil)
         if let popover = sheet.popoverPresentationController {
             popover.sourceView = webView
             popover.sourceRect = CGRect(x: webView.bounds.midX, y: webView.bounds.midY, width: 0, height: 0)
@@ -377,6 +426,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Log.notice("web: finished \(webView.url?.absoluteString ?? "-")")
         webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+        dismissSplash()
         if launchArguments.contains("-BHDiagnostics"), !diagnosticsScheduled {
             diagnosticsScheduled = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -536,5 +586,37 @@ final class GameViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 }
             }
         }
+    }
+}
+
+/// The shared invite text, with a share-sheet header titled like Android's chooser ("Invite to the table") and showing
+/// the die and the invite link's host instead of a generic text icon. Every activity still receives the plain text.
+final class InviteShareItem: NSObject, UIActivityItemSource {
+    private let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        text
+    }
+
+    func activityViewController(_ activityViewController: UIActivityViewController,
+                                itemForActivityType activityType: UIActivity.ActivityType?) -> Any? {
+        text
+    }
+
+    func activityViewControllerLinkMetadata(_ activityViewController: UIActivityViewController) -> LPLinkMetadata? {
+        let metadata = LPLinkMetadata()
+        metadata.title = "Invite to the table"
+        if let range = text.range(of: "https://[^\\s]+", options: .regularExpression), let url = URL(string: String(text[range])) {
+            metadata.originalURL = url
+            metadata.url = url
+        }
+        if let die = UIImage(named: "SplashDie") {
+            metadata.iconProvider = NSItemProvider(object: die)
+        }
+        return metadata
     }
 }
