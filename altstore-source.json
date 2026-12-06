@@ -13,6 +13,15 @@
       "category": "games",
       "versions": [
         {
+          "version": "1.1.2",
+          "buildVersion": "6",
+          "date": "2026-12-06",
+          "localizedDescription": "Bluff Harbour 1.1.2 from VeigaPunk/bluff-harbour-ios (iOS skipped 1.1.1, so this brings both): the music list shows only the two pieces that play, the first-turn tip names the button you see (Bid or Raise), the decisions review says \"there were none\", and while the table waits for your move it no longer redraws its buttons and tips ten times a second. Installs over 1.1.0 and the prototype.",
+          "downloadURL": "https://github.com/VeigaPunk/bluff-harbour-ios/releases/download/v1.1.2/bluff-harbour.ipa",
+          "size": 1725680,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "1.1.0",
           "buildVersion": "4",
           "date": "2026-12-06",
