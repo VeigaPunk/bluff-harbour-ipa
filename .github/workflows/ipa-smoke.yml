@@ -115,6 +115,16 @@ jobs:
           xcodebuild -version
           echo "simulator SDK $(xcrun --sdk iphonesimulator --show-sdk-version), host $(uname -m)"
 
+      # Before the simulator boots: next to a booting simulator this step has taken from 2 to over 3 minutes.
+      - name: Retarget the release binary to the simulator (tools/ipa-to-sim.sh)
+        timeout-minutes: 10
+        run: |
+          bash tools/ipa-to-sim.sh "$OUT/$ASSET" "$OUT/retarget" "$SMOKE_ID" | tee "$OUT/retarget.log"
+          app=$(tail -n 1 "$OUT/retarget.log")
+          [ -d "$app" ] || { echo "::error::tools/ipa-to-sim.sh did not produce an app"; exit 1; }
+          cp "$OUT/retarget/retarget.json" "$OUT/retarget.json"
+          echo "SMOKE_APP=$app" >> "$GITHUB_ENV"
+
       - name: Pick and boot an iPhone simulator
         timeout-minutes: 5
         run: |
@@ -146,15 +156,6 @@ jobs:
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
           udid=$(grep '^SIM_UDID=' "$GITHUB_ENV" | tail -1 | cut -d= -f2)
           xcrun simctl boot "$udid"
-
-      - name: Retarget the release binary to the simulator (tools/ipa-to-sim.sh)
-        timeout-minutes: 3
-        run: |
-          bash tools/ipa-to-sim.sh "$OUT/$ASSET" "$OUT/retarget" "$SMOKE_ID" | tee "$OUT/retarget.log"
-          app=$(tail -n 1 "$OUT/retarget.log")
-          [ -d "$app" ] || { echo "::error::tools/ipa-to-sim.sh did not produce an app"; exit 1; }
-          cp "$OUT/retarget/retarget.json" "$OUT/retarget.json"
-          echo "SMOKE_APP=$app" >> "$GITHUB_ENV"
 
       - name: Install and launch with simctl
         timeout-minutes: 10

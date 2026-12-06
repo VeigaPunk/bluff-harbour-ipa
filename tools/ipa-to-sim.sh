@@ -29,10 +29,13 @@ for tool in vtool codesign lipo plutil ditto; do
 done
 buddy=/usr/libexec/PlistBuddy
 
+log() { echo "$(date -u +%H:%M:%S) $*"; }
+
 rm -rf "$out"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 ditto -x -k "$ipa" "$out"
+log "unzipped $(basename "$ipa")"
 shopt -s nullglob
 apps=("$out"/Payload/*.app)
 shopt -u nullglob
@@ -52,10 +55,26 @@ build_version() {
 report="$out/retarget.json.lines"
 : > "$report"
 count=0
-# Every Mach-O, innermost first, found by content rather than name (frameworks, dylibs, the executable).
+# Every Mach-O, innermost first, found by its magic number rather than its name (frameworks, dylibs, the
+# executable): thin 32/64-bit in either byte order, or fat (0xcafebabe / 0xcafebabf).
+machos() {
+  python3 - "$1" <<'PY'
+import os, sys
+magics = {bytes.fromhex(m) for m in ("cffaedfe", "cefaedfe", "feedfacf", "feedface", "cafebabe", "cafebabf")}
+found = []
+for root, _, files in os.walk(sys.argv[1]):
+    for name in files:
+        path = os.path.join(root, name)
+        if not os.path.islink(path):
+            with open(path, "rb") as f:
+                if f.read(4) in magics:
+                    found.append(path)
+sys.stdout.write("".join(p + "\0" for p in sorted(found, reverse=True)))
+PY
+}
 while IFS= read -r -d '' f; do
-  case "$(file -b "$f")" in Mach-O*) ;; *) continue ;; esac
   rel=${f#"$app/"}
+  log "$rel: Mach-O"
   archs=$(lipo -archs "$f")
   case " $archs " in *" arm64 "*) ;; *) echo "error: $rel has no arm64 slice ($archs)" >&2; exit 1 ;; esac
   if [ "$archs" != arm64 ]; then
@@ -88,7 +107,7 @@ while IFS= read -r -d '' f; do
   printf '{"path": "%s", "platform_before": "%s", "platform_after": "%s", "minos": "%s", "sdk": "%s", "sha256_before": "%s"}\n' \
     "$rel" "$platform" "$new_platform" "$new_minos" "$new_sdk" "$before_sha" >> "$report"
   count=$((count + 1))
-done < <(find "$app" -type f -print0 | sort -z -r)
+done < <(machos "$app")
 [ "$count" -gt 0 ] || { echo "error: no Mach-O found in $app" >&2; exit 1; }
 
 plutil -replace CFBundleIdentifier -string "$new_id" "$plist"
