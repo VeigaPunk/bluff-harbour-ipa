@@ -40,9 +40,11 @@ jobs:
       SMOKE_ID: io.github.veigapunk.bluffharbour.smoke
       XCODEGEN_VERSION: "2.49.0"
       XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
-      # The executable keeps its name, so its process is BluffHarbour; the os_log subsystem is fixed in the code.
+      # The app's own os_log subsystem (fixed in the code, whatever the bundle id), plus errors and faults from its
+      # process (dyld, WebKit). The executable keeps its name, so the process is BluffHarbour.
       APP_LOG_PREDICATE: >-
-        process == "BluffHarbour" OR subsystem == "io.github.veigapunk.bluffharbour"
+        subsystem == "io.github.veigapunk.bluffharbour"
+        OR (process == "BluffHarbour" AND (messageType == error OR messageType == fault))
     steps:
       - uses: actions/checkout@v7
         with:
@@ -155,7 +157,7 @@ jobs:
           echo "SMOKE_APP=$app" >> "$GITHUB_ENV"
 
       - name: Install and launch with simctl
-        timeout-minutes: 4
+        timeout-minutes: 10
         run: |
           xcrun simctl bootstatus "$SIM_UDID" -b >/dev/null
           # The app's log for the whole run (stopped in "Collect the app's log").
@@ -169,27 +171,34 @@ jobs:
             echo "::error::an app under the release id $RELEASE_ID is installed too; the deep links would be ambiguous"
             exit 1
           fi
+          # A cold launch is over in seconds, faster than `simctl io screenshot` can follow: record the screen and
+          # take stills from the video afterwards (ci/video-frames.swift).
+          xcrun simctl io "$SIM_UDID" recordVideo --codec=h264 --force "$OUT/launch.mp4" > "$OUT/record-video.log" 2>&1 &
+          recorder=$!
+          sleep 3
           xcrun simctl launch --terminate-running-process --stdout="$OUT/app-stdout.log" --stderr="$OUT/app-stdout.log" \
             "$SIM_UDID" "$SMOKE_ID" | tee "$OUT/launch.txt"
-          # The launch screen, then the splash, then the page: a burst of framebuffer captures.
-          for i in 01 02 03 04 05 06 07 08; do
-            xcrun simctl io "$SIM_UDID" screenshot --type=png "$SHOTS/launch-$i.png" >/dev/null 2>&1 || true
-            sleep 0.4
-          done
           # The in-app server served the start page: the shell logs "web: finished http://127.0.0.1:<port>/…".
           loaded=no
           for _ in $(seq 1 60); do
             if grep -q 'web: finished http://127.0.0.1:' "$OUT/app-console.log"; then loaded=yes; break; fi
             sleep 1
           done
-          sleep 2
-          xcrun simctl io "$SIM_UDID" screenshot --type=png "$SHOTS/launch-99-loaded.png" >/dev/null 2>&1 || true
+          sleep 4
+          kill -INT "$recorder" 2>/dev/null || true
+          for _ in $(seq 1 30); do kill -0 "$recorder" 2>/dev/null || break; sleep 1; done
+          xcrun simctl io "$SIM_UDID" screenshot --type=png "$SHOTS/launch-loaded.png" >/dev/null 2>&1 || true
           pid=$(xcrun simctl spawn "$SIM_UDID" launchctl list | awk -v id="UIKitApplication:$SMOKE_ID" 'index($3, id) == 1 {print $1}')
           echo "== app log so far"
           cat "$OUT/app-console.log"
           echo "process: ${pid:-none}; start page loaded from the in-app server: $loaded"
           { echo "LAUNCH_PID=${pid:-}"; echo "LAUNCH_LOADED=$loaded"; } >> "$GITHUB_ENV"
           xcrun simctl terminate "$SIM_UDID" "$SMOKE_ID" || true
+          if [ -s "$OUT/launch.mp4" ]; then
+            swift ci/video-frames.swift "$OUT/launch.mp4" "$SHOTS" 0.5 14 || echo "::warning::no stills from launch.mp4"
+          else
+            echo "::warning::no launch video: $(cat "$OUT/record-video.log")"
+          fi
           if [ -z "$pid" ] || [ "$pid" = "-" ]; then
             echo "::error::the retargeted release app is not running after simctl launch; see app-console.log and launch-*.png"
             exit 1
@@ -445,6 +454,8 @@ jobs:
             ${{ runner.temp }}/smoke/retarget.log
             ${{ runner.temp }}/smoke/release.json
             ${{ runner.temp }}/smoke/launch.txt
+            ${{ runner.temp }}/smoke/launch.mp4
+            ${{ runner.temp }}/smoke/record-video.log
             ${{ runner.temp }}/smoke/app-console.log
             ${{ runner.temp }}/smoke/app-stdout.log
             ${{ runner.temp }}/smoke/sim-openurl.log
