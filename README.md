@@ -4,7 +4,7 @@ iOS port of [Bluff Harbour](https://veigapunk.github.io/bluff-harbour-online/) (
 
 What is ported, what is adapted to iOS and why: [`docs/PARITY.md`](docs/PARITY.md).
 
-## Get the app
+## Get the app: [download bluff-harbour.ipa](https://github.com/VeigaPunk/bluff-harbour-ipa/releases/latest/download/bluff-harbour.ipa)
 
 > [!IMPORTANT]
 > **[Download bluff-harbour.ipa](https://github.com/VeigaPunk/bluff-harbour-ipa/releases/latest/download/bluff-harbour.ipa)**.
