@@ -128,15 +128,20 @@ final class ReleaseSmokeTests: XCTestCase {
         try require("an enabled Share button", 20) { share.exists && share.isEnabled && share.isHittable }
         share.tap()
         try require("the iOS share sheet", 15) { shareSheetUp(app) }
-        let titled = poll(10) { shows(app, "Invite to the table") }
+        // The sheet's contents come from a system view service; on a busy CI simulator its panel can stay blank for
+        // more than 10 s after the sheet is up.
+        let sheetUp = Date()
+        let titled = poll(45) { shows(app, "Invite to the table") }
+        let waited = Date().timeIntervalSince(sheetUp)
         settle(1.5)
         shot("smoke-03b-share-sheet")
         if !titled {
             let texts = app.staticTexts.allElementsBoundByIndex.prefix(40).map { $0.label }.filter { !$0.isEmpty }
             print("share sheet static texts: \(texts)")
-            throw SmokeFailure(description: "the share sheet's \"Invite to the table\" header was not found")
+            note("FAIL: the share sheet stayed without its \"Invite to the table\" header for 45 s")
+            throw SmokeFailure(description: "the share sheet's \"Invite to the table\" header was not found within 45 s")
         }
-        note("share sheet up, titled \"Invite to the table\"")
+        note("share sheet up, titled \"Invite to the table\" (contents drawn \(String(format: "%.1f", waited)) s after the sheet appeared)")
         dismissShareSheet(app)
         try require("the share sheet to close", 10) { !shareSheetUp(app) }
         settle(1)
