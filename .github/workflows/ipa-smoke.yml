@@ -253,9 +253,10 @@ jobs:
           unzip -q -o "$zip" -d "$RUNNER_TEMP"
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
 
-      # The UI test runner only. The scheme also builds the Debug app (the test target depends on it), but the
-      # .xctestrun is edited so that xcodebuild installs nothing but the runner: the release app is the only app
-      # under test, and the only one claiming the bluffharbour:// scheme.
+      # The scheme builds the Debug app too (the UI test target depends on it), but the .xctestrun is edited so that
+      # its target app is the retargeted release app (xcodebuild insists on one: "UITargetAppPath should be
+      # provided"): xcodebuild installs that same bundle again and never the Debug app, so the release app is the only
+      # app under test and the only one claiming the bluffharbour:// scheme.
       - name: Build the UI test runner
         timeout-minutes: 15
         run: |
@@ -286,9 +287,12 @@ jobs:
               if "BluffHarbourUITests" not in t["TestBundlePath"]:
                   continue
               found = True
-              print("dropping UITargetAppPath", t.pop("UITargetAppPath", None))
-              t.pop("UITargetAppBundleIdentifier", None)
-              t["DependentProductPaths"] = [p for p in t.get("DependentProductPaths", []) if not p.endswith("/BluffHarbour.app")]
+              print("UITargetAppPath", t.get("UITargetAppPath"), "->", os.environ["SMOKE_APP"])
+              t["UITargetAppPath"] = os.environ["SMOKE_APP"]
+              if "UITargetAppBundleIdentifier" in t:
+                  t["UITargetAppBundleIdentifier"] = os.environ["SMOKE_ID"]
+              t["DependentProductPaths"] = [os.environ["SMOKE_APP"] if p.endswith("/BluffHarbour.app") else p
+                                            for p in t.get("DependentProductPaths", [])]
               t.setdefault("EnvironmentVariables", {}).update(env)
               t.setdefault("TestingEnvironmentVariables", {}).update(env)
               print("dependent products:", t["DependentProductPaths"])
@@ -328,6 +332,16 @@ jobs:
             status=1
           else
             echo "DEBUG_APP_INSTALLED=false" >> "$GITHUB_ENV"
+          fi
+          # xcodebuild installed the target app again: it must still be the same executable.
+          installed="$(xcrun simctl get_app_container "$SIM_UDID" "$SMOKE_ID" app)"
+          after=$(shasum -a 256 "$installed/BluffHarbour" | cut -d' ' -f1)
+          before=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["installed_executable_sha256"])' "$OUT/binary.json")
+          echo "installed executable after the test: sha256 $after (before: $before)"
+          echo "INSTALLED_AFTER_TESTS_SHA256=$after" >> "$GITHUB_ENV"
+          if [ "$after" != "$before" ]; then
+            echo "::error::the app installed during the test is not the retargeted release app"
+            status=1
           fi
           ls -l "$SHOTS"
           exit "$status"
