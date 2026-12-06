@@ -171,8 +171,8 @@ jobs:
             echo "::error::an app under the release id $RELEASE_ID is installed too; the deep links would be ambiguous"
             exit 1
           fi
-          # A cold launch is over in seconds, faster than `simctl io screenshot` can follow: record the screen and
-          # take stills from the video afterwards (ci/video-frames.swift).
+          # The first launch on video (uploaded as launch.mp4): a cold launch is over faster than `simctl io screenshot`
+          # can follow. The splash still comes from the UI test (smoke-01a-splash.png).
           xcrun simctl io "$SIM_UDID" recordVideo --codec=h264 --force "$OUT/launch.mp4" > "$OUT/record-video.log" 2>&1 &
           recorder=$!
           sleep 3
@@ -194,13 +194,9 @@ jobs:
           echo "process: ${pid:-none}; start page loaded from the in-app server: $loaded"
           { echo "LAUNCH_PID=${pid:-}"; echo "LAUNCH_LOADED=$loaded"; } >> "$GITHUB_ENV"
           xcrun simctl terminate "$SIM_UDID" "$SMOKE_ID" || true
-          if [ -s "$OUT/launch.mp4" ]; then
-            swift ci/video-frames.swift "$OUT/launch.mp4" "$SHOTS" 0.5 14 || echo "::warning::no stills from launch.mp4"
-          else
-            echo "::warning::no launch video: $(cat "$OUT/record-video.log")"
-          fi
+          [ -s "$OUT/launch.mp4" ] || echo "::warning::no launch video: $(cat "$OUT/record-video.log")"
           if [ -z "$pid" ] || [ "$pid" = "-" ]; then
-            echo "::error::the retargeted release app is not running after simctl launch; see app-console.log and launch-*.png"
+            echo "::error::the retargeted release app is not running after simctl launch; see app-console.log and launch.mp4"
             exit 1
           fi
           if [ "$loaded" != yes ]; then
@@ -418,6 +414,7 @@ jobs:
               "xcode": os.environ.get("DEVELOPER_DIR"),
               "simctl_launch": {"pid": os.environ.get("LAUNCH_PID"), "start_page_loaded": os.environ.get("LAUNCH_LOADED")},
               "debug_app_installed": os.environ.get("DEBUG_APP_INSTALLED"),
+              "installed_executable_sha256_after_tests": os.environ.get("INSTALLED_AFTER_TESTS_SHA256"),
               "tests": {t: tests.get(t, "not run") for t in expected},
               "passed": sum(1 for t in expected if tests.get(t) == "passed"),
               "failed": sum(1 for t in expected if tests.get(t) == "failed"),
