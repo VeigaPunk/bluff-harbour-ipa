@@ -268,20 +268,32 @@ jobs:
           d = plistlib.load(open(src, "rb"))
           env = {"BH_SMOKE_BUNDLE_ID": os.environ["SMOKE_ID"], "BH_SHOTS_DIR": os.environ["SHOTS"],
                  "BH_SMOKE_IPC": os.environ["IPC"]}
-          configs = d.get("TestConfigurations") or [d]
+          # FormatVersion 1 keys each test target by name at the top level; version 2 lists them under
+          # TestConfigurations[].TestTargets. Either way a target is a dict with a TestBundlePath.
+          def targets(node):
+              if isinstance(node, dict):
+                  if "TestBundlePath" in node:
+                      yield node
+                  else:
+                      for v in node.values():
+                          yield from targets(v)
+              elif isinstance(node, list):
+                  for v in node:
+                      yield from targets(v)
+          print("xctestrun FormatVersion", d.get("__xctestrun_metadata__", {}).get("FormatVersion"))
           found = False
-          for config in configs:
-              for t in config.get("TestTargets", []):
-                  if t.get("BlueprintName") != "BluffHarbourUITests":
-                      continue
-                  found = True
-                  print("dropping UITargetAppPath", t.pop("UITargetAppPath", None))
-                  t.pop("UITargetAppBundleIdentifier", None)
-                  t["DependentProductPaths"] = [p for p in t.get("DependentProductPaths", []) if not p.endswith("/BluffHarbour.app")]
-                  t.setdefault("EnvironmentVariables", {}).update(env)
-                  t.setdefault("TestingEnvironmentVariables", {}).update(env)
-                  print("dependent products:", t["DependentProductPaths"])
+          for t in targets(d):
+              if "BluffHarbourUITests" not in t["TestBundlePath"]:
+                  continue
+              found = True
+              print("dropping UITargetAppPath", t.pop("UITargetAppPath", None))
+              t.pop("UITargetAppBundleIdentifier", None)
+              t["DependentProductPaths"] = [p for p in t.get("DependentProductPaths", []) if not p.endswith("/BluffHarbour.app")]
+              t.setdefault("EnvironmentVariables", {}).update(env)
+              t.setdefault("TestingEnvironmentVariables", {}).update(env)
+              print("dependent products:", t["DependentProductPaths"])
           if not found:
+              print(plistlib.dumps(d).decode())
               sys.exit("::error::no BluffHarbourUITests target in " + src)
           # Relative paths (__TESTROOT__) resolve against the file's own folder: keep it next to the products.
           dest = os.path.join(os.path.dirname(src), "smoke.xctestrun")
