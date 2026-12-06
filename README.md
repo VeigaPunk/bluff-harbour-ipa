@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **The iOS app now lives at [VeigaPunk/bluff-harbour-ios](https://github.com/VeigaPunk/bluff-harbour-ios).** Version 1.1.0 and every later update are published there: **[download the latest bluff-harbour.ipa](https://github.com/VeigaPunk/bluff-harbour-ios/releases/latest/download/bluff-harbour.ipa)**. It installs over the prototype below. This repository keeps the 1.0.0 prototype as it was.
+
 # bluff-harbour-ipa
 
 iOS port of [Bluff Harbour](https://veigapunk.github.io/bluff-harbour-online/) (liar's dice at a dockside tavern table), a prototype delivered as a sideloadable `bluff-harbour.ipa`. It is the iOS twin of the Android app released as [`v1.0.0`](https://github.com/VeigaPunk/bluff-harbour-online/releases/tag/v1.0.0): a small native shell (Swift, `WKWebView`) around the same bundled web game, playing at the same tables as the website and the Android app.

@@ -13,6 +13,15 @@
       "category": "games",
       "versions": [
         {
+          "version": "1.1.0",
+          "buildVersion": "4",
+          "date": "2026-12-06",
+          "localizedDescription": "Bluff Harbour 1.1.0, now from VeigaPunk/bluff-harbour-ios: a first-table card with the three rules that matter, table stakes (Greenhorn, Harbour, Veteran), a line after each reveal saying what the cups held, and a look back at your decisions when a table ends. Installs over the prototype.",
+          "downloadURL": "https://github.com/VeigaPunk/bluff-harbour-ios/releases/download/v1.1.0/bluff-harbour.ipa",
+          "size": 1724223,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "1.0.0",
           "buildVersion": "3",
           "date": "2026-12-05",
