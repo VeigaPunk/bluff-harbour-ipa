@@ -13,6 +13,15 @@
       "category": "games",
       "versions": [
         {
+          "version": "1.2.0",
+          "buildVersion": "7",
+          "date": "2026-12-29",
+          "localizedDescription": "Bluff Harbour 1.2.0 from VeigaPunk/bluff-harbour-ios, level with the website and the Android app. Installs over every earlier version.",
+          "downloadURL": "https://github.com/VeigaPunk/bluff-harbour-ios/releases/download/v1.2.0/bluff-harbour.ipa",
+          "size": 1729474,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "1.1.2",
           "buildVersion": "6",
           "date": "2026-12-06",
